@@ -15,8 +15,113 @@ test -x "$MM_MODULES/out/bin/configure"
 
 The scripts in `scripts/` invoke `$MM_MODULES/configure`,
 `$MM_MODULES/build`, `$MM_MODULES/run`, or `$MM_MODULES/flash`.
-Set `MM_MODULES` in each new terminal, or add the export to your shell startup
-file. A local `.env` file is not loaded automatically.
+Set `MM_MODULES` in each new terminal, add the export to your shell startup
+file, or keep it in a private `.env` file as described next.
+
+## Local configuration
+
+Keep your machine's paths and private settings in a `.env` file at the root of
+this repository. Git ignores `.env` and `.env-v1.3.x`, so they stay on your
+machine. No script reads either file: load one into each new terminal with
+`.` (or `source`), from the root of this repository:
+
+```sh
+. ./.env
+```
+
+### What can go in `.env`
+
+These are every environment variable the scripts in `scripts/`, the apps, and
+the modules.cpp tools they call read from your environment:
+
+| Variable | Needed for | Read by |
+|----------|------------|---------|
+| `MM_MODULES` | everything: absolute path of the modules.cpp installation | every `scripts/` wrapper (configure, build, run, flash, clean) and the app READMEs' `$MM_MODULES/...` commands |
+| `picotool_DIR` | Pico builds and flashing: the directory holding `picotoolConfig.cmake` and `picotool` | modules.cpp `build` (Pico SDK targets) and `flash` |
+| `CXX` | optional: the C++ compiler for Linux builds; default `clang++`, else `g++` | `scripts/configure-linux.sh` |
+| `WIFI_SSID` | MQTTClient: network to join (required for it) | `scripts/mqttclient-settings.sh`, run by `scripts/configure_pico_w_mqttclient.sh` |
+| `WIFI_PASSWORD` | MQTTClient: WPA2 passphrase, 8 to 63 characters; empty for an open network | the same |
+| `MQTT_SERVER` | MQTTClient: broker host name or IPv4 address (required for it) | the same |
+| `MQTT_PORT` | MQTTClient: broker port, default 1883 | the same |
+| `MQTT_USERNAME`, `MQTT_PASSWORD` | MQTTClient: broker credentials, default none | the same |
+| `MQTT_DEVICE_NAME` | MQTTClient: client ID, unique per broker, default `pico` | the same |
+| `MQTT_UNIQUE_TOPIC` | MQTTClient: `1` prefixes topics with the device name, default `0` | the same |
+| `MQTT_LED_GPIO` | MQTTClient: GPIO for `/led` on a board without a GPIO LED | the same |
+| `TEMPERATURE_UNITS` | MQTTClient: `C` or `F`, default `C` | the same |
+
+The MQTTClient settings are compiled in when `configure_pico_w_mqttclient.sh`
+runs, so after changing one in `.env`, load it again and rerun that script.
+See `MQTTClient/README.md`.
+
+These do not belong in `.env`:
+
+- `SDL_VIDEODRIVER`, `MM_SDL_DISPLAY_SIZE`, `MM_TOUCH_SCRIPT`,
+  `MM_SCREENSHOT_DIR`, `MM_SCREENSHOT_EVERY`, and `MM_SCREENSHOT_LIMIT` are
+  per-run controls of the Linux SDL board. `scripts/capture-screens.sh` sets
+  them itself for each run; exporting them from `.env` would make every SDL
+  app you start headless or capture frames.
+- The build type (`--build debug`), compilers, SDK, and board in the
+  `configure_*.sh` scripts are fixed in each script, not read from the
+  environment. Edit or copy the script to change them.
+
+### A common `.env` and per-version files
+
+`.env` holds the settings every build shares and the default installation:
+
+```sh
+# .env: common settings, and the default modules.cpp installation
+export MM_MODULES="/absolute/path/to/modules.cpp"
+export picotool_DIR="$MM_MODULES/platforms/pico/pico-sdk/picotool"
+# export CXX=clang++
+
+# MQTTClient's Wi-Fi and broker settings
+export WIFI_SSID="your-network"
+export WIFI_PASSWORD="your-passphrase"
+export MQTT_SERVER="broker.lan"
+# export MQTT_USERNAME="user" MQTT_PASSWORD="secret"
+# export MQTT_DEVICE_NAME="pico1" MQTT_UNIQUE_TOPIC=1
+```
+
+To build against a specific version of modules.cpp, keep a per-version file
+that loads `.env` first and then changes only what differs. `.env-v1.3.x` is
+the example, for a v1.3.x release tree:
+
+```sh
+# .env-v1.3.x: the common settings, then the v1.3.x installation
+. ./.env
+export MM_MODULES="/absolute/path/to/v1.3.x"
+export picotool_DIR="$MM_MODULES/platforms/pico/pico-sdk/picotool"
+```
+
+Load the version file instead of `.env`:
+
+```sh
+. ./.env-v1.3.x
+```
+
+The Wi-Fi and broker settings then come from `.env`, so they are written in
+one place. Set `picotool_DIR` again after `MM_MODULES` changes: the value from
+`.env` still points at the other installation. The version file loads `./.env`
+by a relative path, which is why it must be loaded from the repository root.
+
+The installations differ in what they offer, so pick the file by app:
+
+- MQTTClient needs `mm.mqtt`, which is in modules.cpp, not v1.3.x: use `.env`.
+- `scripts/capture-screens.sh` needs the Linux SDL board's touch-script and
+  screenshot controls, which are in v1.3.x, not modules.cpp: use
+  `.env-v1.3.x`.
+
+Loading a file only sets variables for the current terminal. After switching,
+rerun the app's configure script: the shared `out/config.mdy` records which
+installation it was configured with.
+
+`.env` is plain text. It can hold Wi-Fi and broker passwords because git
+ignores it, but do not copy it anywhere shared. Keep both files readable by
+your user only:
+
+```sh
+chmod 600 .env .env-v1.3.x
+```
 
 ## Build all applications
 

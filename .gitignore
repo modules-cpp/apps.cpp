@@ -76,3 +76,7 @@ screens/
 # MQTTClient credentials, written at configure time
 MQTTClient/settings.hpp
 MQTTClient/settings.hpp.tmp.*
+
+# local environment (MM_MODULES, picotool_DIR)
+.env
+.env-v1.3.x
