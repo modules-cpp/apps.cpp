@@ -12,6 +12,7 @@ folder: clockal
 folder: fractals
 folder: kalkulator
 folder: ServoCommander
+folder: MQTTClient
 ---
 
 # apps.cpp

@@ -44,6 +44,10 @@ playback on the same board; see `MIDICommander/README.md` for format limits.
 GPIOCommander shows and configures the chip's GPIOs, with an ADC
 oscilloscope and a four-lane logic analyzer; see `GPIOCommander/README.md`
 for the pins it reserves on each board.
+MQTTClient is the Pico SDK Wi-Fi MQTT example on `mm.mqtt` for the Pico W
+and Pico 2 W; the Linux tree build skips it. Configure it with
+`./scripts/configure_pico_w_mqttclient.sh`, which compiles in the Wi-Fi and
+broker settings; see `MQTTClient/README.md`.
 
 ## Capture screens on Linux
 

@@ -72,3 +72,7 @@ out*
 
 # screens
 screens/
+
+# MQTTClient credentials, written at configure time
+MQTTClient/settings.hpp
+MQTTClient/settings.hpp.tmp.*
