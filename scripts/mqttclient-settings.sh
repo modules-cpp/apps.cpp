@@ -9,6 +9,9 @@
 #
 # The file holds the Wi-Fi passphrase and broker password. It is ignored by
 # git and written readable by its owner only.
+#
+# Written for mm.shell, modules.cpp's shell, as well as /bin/sh: no umask, no
+# $$, no character classes in case patterns, and a function as trap action.
 set -eu
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -19,12 +22,17 @@ fail() {
     exit 65
 }
 
-# A C++ string literal body: backslash and quote escaped. A value with a
-# newline or another control character is refused rather than mangled.
+# A value with a newline or another control character is refused rather
+# than mangled. tr deletes every control byte; a value it changes had one.
+# This runs before the file is written, not inside the here-document, where
+# a failure would end only the substitution.
+plain() {
+    cleaned=$(printf '%s' "$1" | tr -d '\000-\037\177')
+    [ "$cleaned" = "$1" ] || fail "$2 contains a control character"
+}
+
+# A C++ string literal body: backslash and quote escaped.
 literal() {
-    case "$1" in
-        *[[:cntrl:]]*) fail "$2 contains a control character" ;;
-    esac
     printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
 }
 
@@ -55,12 +63,32 @@ case "$port" in ''|*[!0-9]*) fail "MQTT_PORT must be a number" ;; esac
 case "$unique" in 0) unique=0 ;; 1) unique=1 ;; *) fail "MQTT_UNIQUE_TOPIC must be 0 or 1" ;; esac
 case "$led" in -1) ;; ''|*[!0-9]*) fail "MQTT_LED_GPIO must be a GPIO number" ;; esac
 case "$units" in C|F) ;; *) fail "TEMPERATURE_UNITS must be C or F" ;; esac
+plain "$ssid" WIFI_SSID
+plain "$wifi_password" WIFI_PASSWORD
+plain "$server" MQTT_SERVER
+plain "$username" MQTT_USERNAME
+plain "$password" MQTT_PASSWORD
+plain "$device" MQTT_DEVICE_NAME
 
 if [ "$unique" = 1 ]; then unique_value=true; else unique_value=false; fi
 
-umask 077
-temporary="$settings.tmp.$$"
-trap 'rm -f "$temporary"' EXIT
+# Every literal is made before the trap is set and none inside the
+# here-document: mm.shell runs the EXIT trap at the end of a command
+# substitution too, which would remove the file while it is written.
+ssid_literal=$(literal "$ssid")
+wifi_password_literal=$(literal "$wifi_password")
+server_literal=$(literal "$server")
+username_literal=$(literal "$username")
+password_literal=$(literal "$password")
+device_literal=$(literal "$device")
+
+# mktemp makes a unique file its owner alone can read, beside the settings
+# so the rename below is atomic.
+temporary=$(mktemp "$settings.tmp.XXXXXX")
+remove_temporary() {
+    rm -f "$temporary"
+}
+trap remove_temporary EXIT INT TERM
 cat > "$temporary" <<HEADER
 // MQTTClient settings, written by scripts/mqttclient-settings.sh.
 // It holds the Wi-Fi passphrase and the broker password: never commit it.
@@ -70,13 +98,13 @@ cat > "$temporary" <<HEADER
 
 namespace mqttclient::settings {
 
-inline constexpr std::string_view wifi_ssid = "$(literal "$ssid" WIFI_SSID)";
-inline constexpr std::string_view wifi_password = "$(literal "$wifi_password" WIFI_PASSWORD)";
-inline constexpr std::string_view broker = "$(literal "$server" MQTT_SERVER)";
+inline constexpr std::string_view wifi_ssid = "$ssid_literal";
+inline constexpr std::string_view wifi_password = "$wifi_password_literal";
+inline constexpr std::string_view broker = "$server_literal";
 inline constexpr unsigned int port = $port;
-inline constexpr std::string_view username = "$(literal "$username" MQTT_USERNAME)";
-inline constexpr std::string_view password = "$(literal "$password" MQTT_PASSWORD)";
-inline constexpr std::string_view device_name = "$(literal "$device" MQTT_DEVICE_NAME)";
+inline constexpr std::string_view username = "$username_literal";
+inline constexpr std::string_view password = "$password_literal";
+inline constexpr std::string_view device_name = "$device_literal";
 inline constexpr bool unique_topic = $unique_value;
 inline constexpr int led_gpio = $led;
 inline constexpr char temperature_units = '$units';
@@ -84,5 +112,5 @@ inline constexpr char temperature_units = '$units';
 }  // namespace mqttclient::settings
 HEADER
 mv "$temporary" "$settings"
-trap - EXIT
+trap - EXIT INT TERM
 echo "mqttclient-settings: wrote $settings for $device on $server:$port"

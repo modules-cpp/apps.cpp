@@ -227,6 +227,31 @@ What differs from a Pico:
 A whole-tree Linux build compiles MQTTClient too, so it needs libmosquitto
 installed.
 
+### Testing it
+
+`scripts/test-mqttclient-linux.sh` drives the Linux build through its MCP
+server and checks 84 things: the protocol, every tool, every settings
+refusal, the subscribed topics, unique topics, disconnect and `/exit`,
+saving, restart, reset, and the will when the app is killed. It starts its
+own broker on a free local port and runs the app in a temporary directory,
+so neither your broker nor `MQTTClient/data/` is touched. It needs
+mosquitto and mosquitto-clients and takes about half a minute:
+
+```sh
+"$MM_MODULES/out/bin/shell" --run scripts/test-mqttclient-linux.sh   # -- -v prints every reply
+```
+
+Like every script here it runs under mm.shell, modules.cpp's shell, and
+under `/bin/sh`.
+
+The test's broker is a copy of `/usr/sbin/mosquitto` run from the temporary
+directory. Ubuntu's AppArmor profile for that path denies the broker its
+client sockets (every client sees "The connection was lost", and the
+broker logs "disconnected: Permission denied"), and a profile attaches by
+path. To use the system broker yourself, find the denial with
+`sudo journalctl -k | grep 'apparmor="DENIED".*mosquitto'`, or set the
+profile to complain mode with `sudo aa-complain /etc/apparmor.d/mosquitto`.
+
 ## Try it
 
 Using the Mosquitto clients on another machine:
