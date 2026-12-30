@@ -14,7 +14,8 @@ file: main.cpp
 
 # MQTTClient
 
-The Pico SDK pico_w/wifi/mqtt example over mm.mqtt. It joins Wi-Fi,
+The Pico SDK pico_w/wifi/mqtt example over mm.mqtt, for the Wi-Fi Picos and
+for Linux, where mm.mqtt is libmosquitto and the host's network is used. It joins Wi-Fi,
 connects to one broker with a retained last will of 0 on /online, publishes
 1 there once connected, and reports the chip temperature on /temperature
 every ten seconds by default when it changes. It answers /led (on, off, 1, 0) on
@@ -22,12 +23,14 @@ every ten seconds by default when it changes. It answers /led (on, off, 1, 0) on
 and on /exit unsubscribes, publishes 0 on /online, disconnects, and stops
 reconnecting. A lost connection is retried every five seconds.
 
-The USB console is an MCP server (mm.mcp over stdio). Its tools report
+The console (USB on a Pico, standard input and output on Linux) is an MCP
+server (mm.mcp over stdio); the app exits when its input ends. Its tools report
 status, connect and disconnect, join and leave Wi-Fi, subscribe and
 publish, read the temperature, set the LED, and read and clear the log; and
 they read, change, save, and reset every Wi-Fi, MQTT, LED, temperature, and
-log setting. Saved settings are a JSON file in the board's flash file
-system (mm.fs.local), loaded at start. The console carries only the
+log setting. Saved settings are a JSON file in the local file
+system (mm.fs.local: flash on a Pico, the working directory on Linux),
+loaded at start. The console carries only the
 protocol, so the log is kept in RAM.
 
 The default Wi-Fi and broker settings are compiled in from settings.hpp, which

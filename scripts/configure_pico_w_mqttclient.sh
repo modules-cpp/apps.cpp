@@ -29,6 +29,11 @@ if [ -z "${MM_MODULES:-}" ] || [ ! -x "$MM_MODULES/configure" ]; then
     exit 65
 fi
 
+if [ -z "${WIFI_SSID:-}" ]; then
+    echo "configure_pico_w_mqttclient: set WIFI_SSID to the network the Pico joins" >&2
+    exit 65
+fi
+
 "$script_dir/mqttclient-settings.sh"
 
 exec "$MM_MODULES/configure" \

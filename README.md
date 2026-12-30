@@ -39,9 +39,9 @@ the modules.cpp tools they call read from your environment:
 | `MM_MODULES` | everything: absolute path of the modules.cpp installation | every `scripts/` wrapper (configure, build, run, flash, clean) and the app READMEs' `$MM_MODULES/...` commands |
 | `picotool_DIR` | Pico builds and flashing: the directory holding `picotoolConfig.cmake` and `picotool` | modules.cpp `build` (Pico SDK targets) and `flash` |
 | `CXX` | optional: the C++ compiler for Linux builds; default `clang++`, else `g++` | `scripts/configure-linux.sh` |
-| `WIFI_SSID` | MQTTClient: network to join (required for it) | `scripts/mqttclient-settings.sh`, run by `scripts/configure_pico_w_mqttclient.sh` |
+| `WIFI_SSID` | MQTTClient on a Pico: network to join (required there, unused on Linux) | `scripts/mqttclient-settings.sh`, run by `scripts/configure_pico_w_mqttclient.sh` and `scripts/configure_linux_mqttclient.sh` |
 | `WIFI_PASSWORD` | MQTTClient: WPA2 passphrase, 8 to 63 characters; empty for an open network | the same |
-| `MQTT_SERVER` | MQTTClient: broker host name or IPv4 address (required for it) | the same |
+| `MQTT_SERVER` | MQTTClient: broker host name or IPv4 address (required) | the same |
 | `MQTT_PORT` | MQTTClient: broker port, default 1883 | the same |
 | `MQTT_USERNAME`, `MQTT_PASSWORD` | MQTTClient: broker credentials, default none | the same |
 | `MQTT_DEVICE_NAME` | MQTTClient: client ID, unique per broker, default `pico` | the same |
@@ -50,7 +50,7 @@ the modules.cpp tools they call read from your environment:
 | `TEMPERATURE_UNITS` | MQTTClient: `C` or `F`, default `C` | the same |
 
 The MQTTClient settings are compiled in when `configure_pico_w_mqttclient.sh`
-runs, so after changing one in `.env`, load it again and rerun that script.
+or `configure_linux_mqttclient.sh` runs, so after changing one in `.env`, load it again and rerun that script.
 See `MQTTClient/README.md`.
 
 These do not belong in `.env`:
@@ -149,11 +149,12 @@ playback on the same board; see `MIDICommander/README.md` for format limits.
 GPIOCommander shows and configures the chip's GPIOs, with an ADC
 oscilloscope and a four-lane logic analyzer; see `GPIOCommander/README.md`
 for the pins it reserves on each board.
-MQTTClient is the Pico SDK Wi-Fi MQTT example on `mm.mqtt` for the Pico W
-and Pico 2 W, with an MCP server on its USB console that changes, saves,
-and applies its Wi-Fi and MQTT settings; the Linux tree build skips it. Configure it with
-`./scripts/configure_pico_w_mqttclient.sh`, which compiles in the Wi-Fi and
-broker settings; see `MQTTClient/README.md`.
+MQTTClient is the Pico SDK Wi-Fi MQTT example on `mm.mqtt`, for the Pico W
+and Pico 2 W and for Linux (over libmosquitto), with an MCP server on its
+console that changes, saves, and applies its Wi-Fi and MQTT settings.
+Configure it with `./scripts/configure_pico_w_mqttclient.sh` or
+`./scripts/configure_linux_mqttclient.sh`; the Linux tree build needs
+libmosquitto-dev. See `MQTTClient/README.md`.
 
 ## Capture screens on Linux
 

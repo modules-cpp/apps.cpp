@@ -1,9 +1,10 @@
 # MQTTClient
 
 MQTTClient is the Pico SDK `pico_w/wifi/mqtt` example rebuilt on modules.cpp's
-`mm.mqtt`. It runs on the Wi-Fi Picos: Pico W (`pico-w`) and Pico 2 W
-(`pico2-w-arm`, `pico2-w-riscv`). It needs a modules.cpp installation that has
-`mm.mqtt`, so set `MM_MODULES` to the modules.cpp tree, not v1.3.x.
+`mm.mqtt`. It runs on the Wi-Fi Picos, Pico W (`pico-w`) and Pico 2 W
+(`pico2-w-arm`, `pico2-w-riscv`), and on Linux, over libmosquitto (see
+[Linux](#linux)). It needs a modules.cpp installation that has `mm.mqtt`, so
+set `MM_MODULES` to the modules.cpp tree, not v1.3.x.
 
 ## Topics
 
@@ -35,9 +36,10 @@ state it was sent.
 channel, converted with the datasheet formula (27 °C at 0.706 V, −1.721 mV
 per °C). It reads several degrees off unless calibrated.
 
-## MCP server on the USB console
+## MCP server on the console
 
-The USB console is a Model Context Protocol server, using modules.cpp's
+The console (USB on a Pico, standard input and output on Linux) is a Model
+Context Protocol server, using modules.cpp's
 `mm.mcp` over stdio: newline-delimited JSON-RPC 2.0. An MCP client on the
 host, such as an AI assistant, can then inspect and drive the client:
 
@@ -89,8 +91,10 @@ Changing the network with `connect` or `apply` leaves the current one and
 joins the new one. If that fails, `status`, `wifi_status`, and `log` say
 why: network not found, passphrase refused, broker refused.
 
-Saved settings are a JSON file, `/cfg/mqttclient.json`, in the board's
-flash file system (the top 256 KB of flash, which reflashing the app keeps).
+Saved settings are a JSON file, `/cfg/mqttclient.json`. On a Pico it lives in
+the board's flash file system (the top 256 KB of flash, which reflashing the
+app keeps); on Linux it is `mqttclient.json` in the directory the app runs
+in.
 **Passwords are stored there in plain text**, so anyone who can read the
 board's flash can recover them. `reset_settings` removes the file. Flash
 writes pause interrupts briefly, so the radio waits a few milliseconds
@@ -172,6 +176,57 @@ cd MQTTClient
 it and the script writes it readable by your user only. Rerun the configure
 script to change any setting.
 
+## Linux
+
+On Linux, MQTTClient uses modules.cpp's `platform.linux.mqtt`, which links the
+system's libmosquitto. Its console is standard input and output, so an MCP
+client starts it directly, with no serial bridge. Install the library first:
+
+```sh
+sudo apt install libmosquitto-dev              # and mosquitto, for a local broker
+```
+
+Configure, build, and run from the repository root:
+
+```sh
+. ./.env                                        # MM_MODULES: modules.cpp, not v1.3.x
+export MQTT_SERVER=localhost                    # and the other MQTT_* settings
+./scripts/configure_linux_mqttclient.sh
+(cd MQTTClient && ../scripts/build.sh)
+./scripts/run-mqttclient-linux.sh               # an MCP server on stdin/stdout
+```
+
+`run-mqttclient-linux.sh` runs the app from `MQTTClient/data/`, which git
+ignores, so `save_settings` writes `MQTTClient/data/mqttclient.json`. Point an
+MCP client at the script:
+
+```json
+{
+  "mcpServers": {
+    "mqttclient": {
+      "command": "/absolute/path/to/apps.cpp/scripts/run-mqttclient-linux.sh"
+    }
+  }
+}
+```
+
+What differs from a Pico:
+
+- **Wi-Fi.** The host's own network is used. `WIFI_SSID` is not needed,
+  `configure_wifi` has no effect, `wifi_status` reports the host network and
+  the connection's local address, and `wifi_disconnect` only disconnects from
+  the broker.
+- **LED and temperature.** These need hardware the Linux board's device map
+  names. Without one, `/led` reports state only and there is no temperature;
+  the temperature is read only from a channel named `TEMP`.
+- **Ending.** The app exits when the MCP client closes standard input. After
+  a disconnect it publishes `0` on `/online`.
+- **Standard output** carries only MCP replies. The log stays in RAM, as on a
+  Pico; read it with the `log` tool.
+
+A whole-tree Linux build compiles MQTTClient too, so it needs libmosquitto
+installed.
+
 ## Try it
 
 Using the Mosquitto clients on another machine:
@@ -192,5 +247,4 @@ allow_anonymous true
 listener 1883 0.0.0.0
 ```
 
-On a board without `mm.mqtt` support, such as the Linux SDL board, a whole-tree
-build skips MQTTClient.
+On a board without `mm.mqtt` support, a whole-tree build skips MQTTClient.

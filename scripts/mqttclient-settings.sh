@@ -1,8 +1,9 @@
 #!/bin/sh
 # Write MQTTClient/settings.hpp from the environment.
 #
-# Required: WIFI_SSID, MQTT_SERVER. WIFI_PASSWORD may be empty for an open
-# network. Optional: MQTT_PORT (1883), MQTT_USERNAME, MQTT_PASSWORD,
+# Required: MQTT_SERVER, and on a Wi-Fi Pico WIFI_SSID (the Pico configure
+# script checks it; Linux uses the host's network). WIFI_PASSWORD may be
+# empty for an open network. Optional: MQTT_PORT (1883), MQTT_USERNAME, MQTT_PASSWORD,
 # MQTT_DEVICE_NAME (pico), MQTT_UNIQUE_TOPIC (0 or 1), MQTT_LED_GPIO (none),
 # TEMPERATURE_UNITS (C or F).
 #
@@ -32,9 +33,8 @@ if [ "$#" -ne 0 ]; then
     exit 64
 fi
 
-[ -n "${WIFI_SSID:-}" ] || fail "set WIFI_SSID"
 [ -n "${MQTT_SERVER:-}" ] || fail "set MQTT_SERVER"
-ssid=$WIFI_SSID
+ssid=${WIFI_SSID:-}
 wifi_password=${WIFI_PASSWORD:-}
 server=$MQTT_SERVER
 port=${MQTT_PORT:-1883}

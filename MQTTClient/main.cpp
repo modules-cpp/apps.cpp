@@ -3,7 +3,10 @@
 // chip temperature periodically when it changes, and answers /led, /print,
 // /ping, and /exit.
 //
-// The USB console is an MCP server over stdio (mm.mcp). An MCP client on the
+// It builds for the Wi-Fi Picos and for Linux, where the MQTT provider is
+// libmosquitto and the console is standard input and output.
+//
+// The console is an MCP server over stdio (mm.mcp). An MCP client on the
 // host reads status and the log, changes every Wi-Fi, MQTT, LED,
 // temperature, and log setting, connects and disconnects, subscribes, and
 // publishes. Settings start from settings.hpp, which
@@ -220,7 +223,9 @@ std::string_view read_count(const Arguments& a, std::string_view key, long long 
 }
 
 std::string_view apply_wifi(const Arguments& a, Config& c) {
-    if (auto e = read_field(a, "ssid", c.ssid, 1, 32, "ssid must be 1 to 32 bytes");
+    // Empty means no Wi-Fi network: Linux uses the host's, and a Pico then
+    // cannot connect until one is set.
+    if (auto e = read_field(a, "ssid", c.ssid, 0, 32, "ssid must be at most 32 bytes");
         !e.empty())
         return e;
     if (a.has("password")) {
@@ -377,7 +382,7 @@ std::string_view load_saved(Config& c) {
 }
 
 std::string_view save(const Config& c) {
-    if (!storage_mounted) return "no flash file system on this board";
+    if (!storage_mounted) return "no local file system to save to";
     Text out{file_buffer};
     out.add("{\"wifi\":{\"ssid\":");
     out.add_json(c.ssid.view());
@@ -538,8 +543,11 @@ void led_initialize() {
 }
 
 // ---------------------------------------------------------------------------
-// Temperature, from the chip's internal sensor on its own ADC channel, with
-// the RP2040 datasheet's conversion: 27 C at 0.706 V, -1.721 mV per degree.
+// Temperature, from the RP2040 and RP2350 internal sensor on its own ADC
+// channel, which the Pico provider names TEMP, with the datasheet's
+// conversion: 27 C at 0.706 V, -1.721 mV per degree. Another platform's
+// channels are not that sensor, whatever they are called, so on Linux the
+// thermometer is absent unless a device map names a channel TEMP.
 
 struct Thermometer {
     bool available = false;
@@ -554,9 +562,9 @@ void temperature_initialize() {
     const auto description = mm::mcu::adc_description();
     bool found = false;
     for (const auto& channel : description.channels) {
-        // The internal sensor is the channel attached to no pad. It reports
-        // no reference of its own; the pin channels share the converter's.
-        if (!channel.gpio && !found) {
+        // The internal sensor is attached to no pad. It reports no reference
+        // of its own; the pin channels share the converter's.
+        if (!channel.gpio && channel.name == "TEMP" && !found) {
             thermometer.channel = channel.number;
             thermometer.bits = channel.bits;
             found = true;
@@ -669,8 +677,10 @@ mm::mqtt::Status connect() {
 
     log("Connecting to ");
     log(config.server.view());
-    log(" via ");
-    log(config.ssid.view());
+    if (config.ssid.length != 0) {
+        log(" via ");
+        log(config.ssid.view());
+    }
     log(" as ");
     log(config.client_id.view());
     log("\n");
@@ -814,7 +824,7 @@ std::string_view yes_no(bool value) { return value ? "yes" : "no"; }
 
 std::string_view settings_source() {
     return settings_changed ? "changed, not saved"
-           : settings_saved ? "saved in flash"
+           : settings_saved ? "saved"
                             : "compiled defaults";
 }
 
@@ -990,7 +1000,7 @@ mm::mcp::ToolResult save_settings_tool(const Arguments&, void*) {
     settings_saved = true;
     settings_changed = false;
     reply.clear();
-    reply.add("settings saved to flash; they load at the next start");
+    reply.add("settings saved; they load at the next start");
     return done();
 }
 
@@ -1031,8 +1041,11 @@ mm::mcp::ToolResult wifi_status_tool(const Arguments&, void*) {
     if (status != mm::mqtt::Status::Ok) return fail(status_name(status));
     reply.clear();
     add_line("state", network_state_name(network.state));
-    add_line("network",
-             network.name().empty() ? std::string_view{"(none joined)"} : network.name());
+    const bool host_network =
+        network.state == mm::mqtt::NetworkState::Up && network.name().empty();
+    add_line("network", host_network            ? std::string_view{"the host's own network"}
+                        : network.name().empty() ? std::string_view{"(none joined)"}
+                                                 : network.name());
     if (network.state == mm::mqtt::NetworkState::Up) {
         reply.add("address: ");
         for (std::size_t i = 0; i < network.address.size(); ++i) {
@@ -1046,7 +1059,8 @@ mm::mcp::ToolResult wifi_status_tool(const Arguments&, void*) {
         reply.add_number(network.rssi_dbm);
         reply.add(" dBm\n");
     }
-    add_line("configured", config.ssid.view());
+    add_line("configured", host_network ? std::string_view{"(not used on this platform)"}
+                                        : config.ssid.view());
     return done();
 }
 
@@ -1055,6 +1069,9 @@ mm::mcp::ToolResult wifi_disconnect_tool(const Arguments&, void*) {
     config.auto_connect = false;
     disconnect();
     const auto status = client().leave_network();
+    if (status == mm::mqtt::Status::Unsupported)
+        return fail("disconnected from the broker; this platform uses the host's own "
+                    "network, which the client does not leave");
     if (status != mm::mqtt::Status::Ok) return fail(status_name(status));
     log("Left Wi-Fi\n");
     reply.clear();
@@ -1212,9 +1229,10 @@ const std::array<mm::mcp::Tool, tool_count> tool_table = {{
      .handler = &get_settings_tool},
     {.name = "configure_wifi",
      .description = "Change the Wi-Fi network; omitted fields stay. Takes effect at "
-                    "the next connect, or now with apply. save_settings keeps it.",
+                    "the next connect, or now with apply. save_settings keeps it. "
+                    "Ignored on Linux, which uses the host's network.",
      .input_schema = R"({"type":"object","properties":{)"
-                     R"("ssid":{"type":"string","minLength":1,"maxLength":32},)"
+                     R"("ssid":{"type":"string","maxLength":32},)"
                      R"("password":{"type":"string","maxLength":63,"description":)"
                      R"("8 to 63 characters, or empty for an open network"},)"
                      R"("apply":{"type":"boolean","description":"reconnect now"}}})",
@@ -1255,8 +1273,9 @@ const std::array<mm::mcp::Tool, tool_count> tool_table = {{
                      R"("messages":{"type":"boolean"}}})",
      .handler = &configure_log_tool},
     {.name = "save_settings",
-     .description = "Store the current settings in flash; they load at the next start. "
-                    "Passwords are stored in plain text.",
+     .description = "Store the current settings (in flash on a Pico, in a file on "
+                    "Linux); they load at the next start. Passwords are stored in "
+                    "plain text.",
      .input_schema = no_arguments,
      .handler = &save_settings_tool},
     {.name = "reset_settings",
@@ -1333,7 +1352,7 @@ int main() {
     static mm::mcp::Server server{tools, line, console};
     server.set_identity({.name = "mqttclient",
                          .version = "0.2.0",
-                         .instructions = "A Pico W MQTT client. Start with status and "
+                         .instructions = "An MQTT client. Start with status and "
                                          "get_settings. configure_* changes settings, "
                                          "connect applies them, save_settings keeps them."});
     for (const auto& tool : tool_table)
@@ -1345,14 +1364,14 @@ int main() {
         const auto loaded = load_saved(config);
         if (loaded.empty()) {
             settings_saved = true;
-            log("Settings loaded from flash\n");
+            log("Saved settings loaded\n");
         } else if (loaded != "none") {
             log("Saved settings ignored: ");
             log(loaded);
             log("\n");
         }
     } else {
-        log("No flash file system: settings cannot be saved\n");
+        log("No local file system: settings cannot be saved\n");
     }
 
     const auto initialized = client().initialize();
@@ -1367,8 +1386,13 @@ int main() {
 
     while (true) {
         // A reply the host does not take is TransportError: nobody is
-        // listening, which is not a reason to stop.
-        if (serving) (void)server.poll();
+        // listening, which is not a reason to stop. The end of input is: on
+        // Linux it means the MCP client closed standard input and left. A
+        // Pico's USB console never ends.
+        if (serving && server.poll() == Status::EndOfInput) {
+            disconnect();
+            return 0;
+        }
         (void)mm::mcu::delay_ms(poll_period_ms);
         if (!state.radio) continue;
 
