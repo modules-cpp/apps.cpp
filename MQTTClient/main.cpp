@@ -1,13 +1,15 @@
 // MQTTClient: the Pico SDK pico_w/wifi/mqtt example on modules.cpp. It joins
 // Wi-Fi, connects to one broker with a last will on /online, publishes the
-// chip temperature every ten seconds when it changes, and answers /led,
-// /print, /ping, and /exit. Every network setting comes from settings.hpp,
-// which scripts/mqttclient-settings.sh writes at configure time.
+// chip temperature periodically when it changes, and answers /led, /print,
+// /ping, and /exit.
 //
-// The USB console is an MCP server over stdio (mm.mcp): an MCP client on the
-// host reads status, the temperature, received messages, and the log, sets
-// the LED, and publishes. The console carries only the protocol, so the log
-// is kept in RAM and read with the log tool.
+// The USB console is an MCP server over stdio (mm.mcp). An MCP client on the
+// host reads status and the log, changes every Wi-Fi, MQTT, LED,
+// temperature, and log setting, connects and disconnects, subscribes, and
+// publishes. Settings start from settings.hpp, which
+// scripts/mqttclient-settings.sh writes at configure time; save_settings
+// stores the current ones in flash, and they are loaded at the next start.
+// The console carries only the protocol, so the log is kept in RAM.
 #include "settings.hpp"
 
 #include <algorithm>
@@ -17,6 +19,8 @@
 #include <span>
 #include <string_view>
 
+import mm.fs;
+import mm.fs.local;
 import mm.mcp;
 import mm.mcu;
 import mm.mqtt;
@@ -24,33 +28,81 @@ import mm.stdio;
 
 namespace {
 
-namespace settings = mqttclient::settings;
+namespace defaults = mqttclient::settings;
 using mm::mqtt::Qos;
 
-constexpr unsigned long temperature_period_ms = 10'000;
 constexpr unsigned long reconnect_period_ms = 5'000;
 constexpr unsigned long poll_period_ms = 10;
+// connect blocks, and the MCP server waits with it: keep it short.
+constexpr unsigned int connect_timeout_ms = 15'000;
+
+constexpr std::string_view settings_mount = "/cfg";
+constexpr std::string_view settings_path = "/cfg/mqttclient.json";
 
 // ---------------------------------------------------------------------------
-// The log, kept in RAM because the console belongs to the MCP server. The
-// newest text overwrites the oldest; the log tool reads it back in order.
+// Text.
 
-struct LogRing {
-    std::array<char, 2048> text{};
-    std::size_t next = 0;      // where the next byte goes
-    bool wrapped = false;
+// A fixed buffer for one setting or topic.
+struct Field {
+    std::array<char, 128> data{};
+    std::size_t length = 0;
+
+    [[nodiscard]] std::string_view view() const { return {data.data(), length}; }
+    bool set(std::string_view text) {
+        if (text.size() > data.size()) return false;
+        std::copy(text.begin(), text.end(), data.begin());
+        length = text.size();
+        return true;
+    }
 };
 
-LogRing log_ring;
+// An output buffer that drops what does not fit.
+struct Text {
+    std::span<char> data;
+    std::size_t length = 0;
 
-void log(std::string_view text) {
-    for (const char ch : text) {
-        log_ring.text[log_ring.next++] = ch;
-        if (log_ring.next == log_ring.text.size()) {
-            log_ring.next = 0;
-            log_ring.wrapped = true;
-        }
+    void clear() { length = 0; }
+    void add(std::string_view part) {
+        for (const char ch : part)
+            if (length < data.size()) data[length++] = ch;
     }
+    void add_number(long value) {
+        std::array<char, 24> digits{};
+        const auto end = std::to_chars(digits.data(), digits.data() + digits.size(), value).ptr;
+        add({digits.data(), static_cast<std::size_t>(end - digits.data())});
+    }
+    // A JSON string, quoted and escaped.
+    void add_json(std::string_view text) {
+        constexpr std::string_view hex = "0123456789abcdef";
+        add("\"");
+        for (const char ch : text) {
+            const auto byte = static_cast<unsigned char>(ch);
+            if (ch == '"' || ch == '\\') {
+                add("\\");
+                add({&ch, 1});
+            } else if (byte < 0x20) {
+                add("\\u00");
+                add({&hex[byte >> 4], 1});
+                add({&hex[byte & 0x0f], 1});
+            } else {
+                add({&ch, 1});
+            }
+        }
+        add("\"");
+    }
+    [[nodiscard]] std::string_view view() const { return {data.data(), length}; }
+};
+
+bool equals_ignoring_case(std::string_view left, std::string_view right) {
+    if (left.size() != right.size()) return false;
+    for (std::size_t i = 0; i < left.size(); ++i) {
+        auto a = left[i];
+        auto b = right[i];
+        if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return true;
 }
 
 std::string_view status_name(mm::mqtt::Status status) {
@@ -69,8 +121,357 @@ std::string_view status_name(mm::mqtt::Status status) {
     return "unknown";
 }
 
-// The most recent received messages, for the messages tool: each topic and
-// the head of its payload.
+std::string_view network_state_name(mm::mqtt::NetworkState state) {
+    switch (state) {
+        case mm::mqtt::NetworkState::Down: return "down";
+        case mm::mqtt::NetworkState::Joining: return "joining";
+        case mm::mqtt::NetworkState::NoAddress: return "joined, waiting for an address";
+        case mm::mqtt::NetworkState::Up: return "up";
+        case mm::mqtt::NetworkState::Failed: return "join failed";
+        case mm::mqtt::NetworkState::NotFound: return "network not found";
+        case mm::mqtt::NetworkState::BadAuth: return "passphrase refused";
+    }
+    return "unknown";
+}
+
+// ---------------------------------------------------------------------------
+// Settings: the compiled defaults, then what save_settings stored, then what
+// the configure tools change. Connection settings take effect at the next
+// connect; LED, temperature, and log settings at once.
+
+struct Config {
+    Field ssid;
+    Field wifi_password;
+    Field server;
+    Field username;
+    Field password;
+    Field client_id;
+    unsigned int port = 1883;
+    unsigned int keep_alive_s = 60;
+    bool unique_topic = false;
+    int led_gpio = -1;
+    bool led_active_high = true;
+    unsigned int temperature_period_s = 10;
+    char temperature_units = 'C';
+    bool log_temperature = true;
+    bool log_messages = true;
+    bool auto_connect = true;   // connect at start and after a lost connection
+};
+
+Config config;
+bool settings_saved = false;     // a saved file was loaded or written
+bool settings_changed = false;   // changed since then
+bool storage_mounted = false;
+
+void load_defaults(Config& c) {
+    c = Config{};
+    (void)c.ssid.set(defaults::wifi_ssid);
+    (void)c.wifi_password.set(defaults::wifi_password);
+    (void)c.server.set(defaults::broker);
+    (void)c.username.set(defaults::username);
+    (void)c.password.set(defaults::password);
+    (void)c.client_id.set(defaults::device_name);
+    c.port = defaults::port;
+    c.unique_topic = defaults::unique_topic;
+    c.led_gpio = defaults::led_gpio;
+    c.temperature_units = defaults::temperature_units;
+}
+
+// Each apply_* reads the members it knows from arguments into c, leaving the
+// others alone, and answers an error message, empty when every member given
+// was valid. The configure tools and the saved file use the same names.
+
+using mm::mcp::Arguments;
+using mm::mcp::Status;
+
+std::string_view read_field(const Arguments& a, std::string_view key, Field& out,
+                            std::size_t minimum, std::size_t maximum,
+                            std::string_view error) {
+    std::array<char, 128> buffer{};
+    std::size_t length = 0;
+    const auto status = a.string(key, buffer, length);
+    if (status == Status::NotFound) return {};
+    if (status != Status::Ok || length < minimum || length > maximum) return error;
+    (void)out.set({buffer.data(), length});
+    return {};
+}
+
+std::string_view read_flag(const Arguments& a, std::string_view key, bool& out,
+                           std::string_view error) {
+    bool value = false;
+    const auto status = a.boolean(key, value);
+    if (status == Status::NotFound) return {};
+    if (status != Status::Ok) return error;
+    out = value;
+    return {};
+}
+
+std::string_view read_count(const Arguments& a, std::string_view key, long long minimum,
+                            long long maximum, long long& out, bool& present,
+                            std::string_view error) {
+    present = false;
+    long long value = 0;
+    const auto status = a.integer(key, value);
+    if (status == Status::NotFound) return {};
+    if (status != Status::Ok || value < minimum || value > maximum) return error;
+    out = value;
+    present = true;
+    return {};
+}
+
+std::string_view apply_wifi(const Arguments& a, Config& c) {
+    if (auto e = read_field(a, "ssid", c.ssid, 1, 32, "ssid must be 1 to 32 bytes");
+        !e.empty())
+        return e;
+    if (a.has("password")) {
+        Field secret;
+        if (auto e = read_field(a, "password", secret, 0, 63,
+                                "password must be empty or 8 to 63 characters");
+            !e.empty())
+            return e;
+        if (secret.length != 0 && secret.length < 8)
+            return "password must be empty or 8 to 63 characters";
+        c.wifi_password = secret;
+    }
+    return {};
+}
+
+std::string_view apply_mqtt(const Arguments& a, Config& c) {
+    if (auto e = read_field(a, "server", c.server, 1, 128,
+                            "server must be a host name or address of 1 to 128 bytes");
+        !e.empty())
+        return e;
+    if (auto e = read_field(a, "username", c.username, 0, 64,
+                            "username must be at most 64 bytes");
+        !e.empty())
+        return e;
+    if (auto e = read_field(a, "password", c.password, 0, 64,
+                            "password must be at most 64 bytes");
+        !e.empty())
+        return e;
+    if (auto e = read_field(a, "client_id", c.client_id, 1, 64,
+                            "client_id must be 1 to 64 bytes");
+        !e.empty())
+        return e;
+    long long value = 0;
+    bool present = false;
+    if (auto e = read_count(a, "port", 1, 65535, value, present, "port must be 1 to 65535");
+        !e.empty())
+        return e;
+    if (present) c.port = static_cast<unsigned int>(value);
+    if (auto e = read_count(a, "keep_alive_s", 0, 65535, value, present,
+                            "keep_alive_s must be 0 to 65535");
+        !e.empty())
+        return e;
+    if (present) c.keep_alive_s = static_cast<unsigned int>(value);
+    if (auto e = read_flag(a, "unique_topic", c.unique_topic, "unique_topic must be a boolean");
+        !e.empty())
+        return e;
+    if (c.password.length != 0 && c.username.length == 0)
+        return "an MQTT password needs a username";
+    return {};
+}
+
+std::string_view apply_led(const Arguments& a, Config& c) {
+    long long value = 0;
+    bool present = false;
+    if (auto e = read_count(a, "gpio", -1, 47, value, present,
+                            "gpio must be a GPIO number, or -1 for none");
+        !e.empty())
+        return e;
+    if (present) c.led_gpio = static_cast<int>(value);
+    return read_flag(a, "active_high", c.led_active_high, "active_high must be a boolean");
+}
+
+std::string_view apply_temperature(const Arguments& a, Config& c) {
+    long long value = 0;
+    bool present = false;
+    if (auto e = read_count(a, "period_s", 1, 3600, value, present,
+                            "period_s must be 1 to 3600");
+        !e.empty())
+        return e;
+    if (present) c.temperature_period_s = static_cast<unsigned int>(value);
+    Field units;
+    if (auto e = read_field(a, "units", units, 1, 1, "units must be C or F"); !e.empty())
+        return e;
+    if (units.length == 1) {
+        const char given = units.data[0];
+        const char unit = given == 'f' ? 'F' : (given == 'c' ? 'C' : given);
+        if (unit != 'C' && unit != 'F') return "units must be C or F";
+        c.temperature_units = unit;
+    }
+    return {};
+}
+
+std::string_view apply_log(const Arguments& a, Config& c) {
+    if (auto e = read_flag(a, "temperature", c.log_temperature, "temperature must be a boolean");
+        !e.empty())
+        return e;
+    return read_flag(a, "messages", c.log_messages, "messages must be a boolean");
+}
+
+// ---------------------------------------------------------------------------
+// The log, kept in RAM because the console belongs to the MCP server. The
+// newest text overwrites the oldest; the log tool reads it back in order.
+
+struct LogRing {
+    std::array<char, 2048> text{};
+    std::size_t next = 0;
+    bool wrapped = false;
+};
+
+LogRing log_ring;
+
+void log(std::string_view text) {
+    for (const char ch : text) {
+        log_ring.text[log_ring.next++] = ch;
+        if (log_ring.next == log_ring.text.size()) {
+            log_ring.next = 0;
+            log_ring.wrapped = true;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Persistence: one JSON document in the board's flash file system, in the
+// same shape the configure tools take, so the same apply_* read it.
+
+std::array<char, 1536> file_buffer{};
+
+std::string_view load_saved(Config& c) {
+    mm::fs::File file;
+    const auto opened =
+        mm::fs::open(settings_path, mm::fs::Access::Read, mm::fs::Disposition::OpenExisting, file);
+    if (opened == mm::fs::Status::NotFound) return "none";
+    if (opened != mm::fs::Status::Ok) return "unreadable";
+    std::size_t total = 0;
+    while (total < file_buffer.size()) {
+        std::size_t count = 0;
+        if (file.read(std::as_writable_bytes(std::span<char>{file_buffer.data() + total,
+                                                             file_buffer.size() - total}),
+                      count) != mm::fs::Status::Ok)
+            return "unreadable";
+        if (count == 0) break;
+        total += count;
+    }
+    (void)file.close();
+    const Arguments saved{std::string_view{file_buffer.data(), total}};
+    static Config candidate;
+    candidate = c;
+    Arguments part;
+    if (saved.object("wifi", part) == Status::Ok && !apply_wifi(part, candidate).empty())
+        return "invalid wifi section";
+    if (saved.object("mqtt", part) == Status::Ok && !apply_mqtt(part, candidate).empty())
+        return "invalid mqtt section";
+    if (saved.object("led", part) == Status::Ok && !apply_led(part, candidate).empty())
+        return "invalid led section";
+    if (saved.object("temperature", part) == Status::Ok &&
+        !apply_temperature(part, candidate).empty())
+        return "invalid temperature section";
+    if (saved.object("log", part) == Status::Ok && !apply_log(part, candidate).empty())
+        return "invalid log section";
+    if (!read_flag(saved, "auto_connect", candidate.auto_connect, "invalid").empty())
+        return "invalid auto_connect";
+    c = candidate;
+    return {};
+}
+
+std::string_view save(const Config& c) {
+    if (!storage_mounted) return "no flash file system on this board";
+    Text out{file_buffer};
+    out.add("{\"wifi\":{\"ssid\":");
+    out.add_json(c.ssid.view());
+    out.add(",\"password\":");
+    out.add_json(c.wifi_password.view());
+    out.add("},\"mqtt\":{\"server\":");
+    out.add_json(c.server.view());
+    out.add(",\"port\":");
+    out.add_number(c.port);
+    out.add(",\"username\":");
+    out.add_json(c.username.view());
+    out.add(",\"password\":");
+    out.add_json(c.password.view());
+    out.add(",\"client_id\":");
+    out.add_json(c.client_id.view());
+    out.add(",\"unique_topic\":");
+    out.add(c.unique_topic ? "true" : "false");
+    out.add(",\"keep_alive_s\":");
+    out.add_number(c.keep_alive_s);
+    out.add("},\"led\":{\"gpio\":");
+    out.add_number(c.led_gpio);
+    out.add(",\"active_high\":");
+    out.add(c.led_active_high ? "true" : "false");
+    out.add("},\"temperature\":{\"period_s\":");
+    out.add_number(c.temperature_period_s);
+    out.add(",\"units\":");
+    out.add_json({&c.temperature_units, 1});
+    out.add("},\"log\":{\"temperature\":");
+    out.add(c.log_temperature ? "true" : "false");
+    out.add(",\"messages\":");
+    out.add(c.log_messages ? "true" : "false");
+    out.add("},\"auto_connect\":");
+    out.add(c.auto_connect ? "true" : "false");
+    out.add("}\n");
+    if (out.length == file_buffer.size()) return "settings do not fit the file buffer";
+
+    mm::fs::File file;
+    if (mm::fs::open(settings_path, mm::fs::Access::Write,
+                     mm::fs::Disposition::CreateOrTruncate, file) != mm::fs::Status::Ok)
+        return "cannot open the settings file";
+    const auto bytes = std::as_bytes(std::span<const char>{file_buffer.data(), out.length});
+    std::size_t offset = 0;
+    while (offset < bytes.size()) {
+        std::size_t written = 0;
+        if (file.write(bytes.subspan(offset), written) != mm::fs::Status::Ok || written == 0)
+            return "cannot write the settings file";
+        offset += written;
+    }
+    if (file.sync() != mm::fs::Status::Ok || file.close() != mm::fs::Status::Ok)
+        return "cannot finish the settings file";
+    return {};
+}
+
+// ---------------------------------------------------------------------------
+// Topics: /name, or /<client_id>/name with unique_topic, so several boards
+// can share one broker. Rebuilt at every connect from the settings then.
+
+struct Topics {
+    Field online, led, led_state, print, ping, uptime, exit, temperature;
+};
+
+Topics topics;
+
+Field topic(std::string_view name) {
+    Field result;
+    Text text{result.data};
+    if (config.unique_topic) {
+        text.add("/");
+        text.add(config.client_id.view());
+    }
+    text.add(name);
+    result.length = text.length;
+    return result;
+}
+
+void build_topics() {
+    topics.online = topic("/online");
+    topics.led = topic("/led");
+    topics.led_state = topic("/led/state");
+    topics.print = topic("/print");
+    topics.ping = topic("/ping");
+    topics.uptime = topic("/uptime");
+    topics.exit = topic("/exit");
+    topics.temperature = topic("/temperature");
+}
+
+// Topics an MCP client subscribed to, kept across reconnects.
+std::array<Field, 4> extra_topics{};
+std::size_t extra_count = 0;
+
+// ---------------------------------------------------------------------------
+// Received messages, for the messages tool: each topic and the head of its
+// payload.
+
 struct Received {
     std::array<char, 64> topic{};
     std::size_t topic_length = 0;
@@ -85,76 +486,26 @@ std::size_t received_count = 0;
 
 void remember(const mm::mqtt::Message& message) {
     auto& slot = received_ring[received_next];
-    const auto topic = message.topic();
+    const auto to = message.topic();
     const auto text = message.text();
-    slot.topic_length = topic.size() < slot.topic.size() ? topic.size() : slot.topic.size();
-    std::copy_n(topic.data(), slot.topic_length, slot.topic.data());
-    slot.payload_length = text.size() < slot.payload.size() ? text.size() : slot.payload.size();
+    slot.topic_length = std::min(to.size(), slot.topic.size());
+    std::copy_n(to.data(), slot.topic_length, slot.topic.data());
+    slot.payload_length = std::min(text.size(), slot.payload.size());
     std::copy_n(text.data(), slot.payload_length, slot.payload.data());
     slot.truncated = message.truncated || text.size() > slot.payload.size() ||
-                     topic.size() > slot.topic.size();
+                     to.size() > slot.topic.size();
     received_next = (received_next + 1) % received_ring.size();
     if (received_count < received_ring.size()) ++received_count;
 }
 
-// What the status tool reports.
-struct State {
-    bool connected = false;
-    bool stopped = false;          // /exit was received, or MQTT is unavailable
-    bool unavailable = false;      // the radio or MQTT did not initialize
-    unsigned long connects = 0;
-    mm::mqtt::Status last_connect = mm::mqtt::Status::Ok;
-    bool attempted = false;
-    bool temperature_valid = false;
-    long temperature_centi = 0;
-};
-
-State state;
-
-// ---------------------------------------------------------------------------
-// Topics: /name, or /<device>/name when settings ask for unique topics so
-// that several boards can share one broker.
-
-struct Topic {
-    std::array<char, mm::mqtt::max_topic_length> text{};
-    std::size_t length = 0;
-
-    [[nodiscard]] std::string_view view() const { return {text.data(), length}; }
-};
-
-Topic topic(std::string_view name) {
-    Topic result;
-    const auto append = [&result](std::string_view part) {
-        for (const char ch : part)
-            if (result.length < result.text.size()) result.text[result.length++] = ch;
-    };
-    if (settings::unique_topic) {
-        append("/");
-        append(settings::device_name);
-    }
-    append(name);
-    return result;
-}
-
-const Topic online_topic = topic("/online");
-const Topic led_topic = topic("/led");
-const Topic led_state_topic = topic("/led/state");
-const Topic print_topic = topic("/print");
-const Topic ping_topic = topic("/ping");
-const Topic uptime_topic = topic("/uptime");
-const Topic exit_topic = topic("/exit");
-const Topic temperature_topic = topic("/temperature");
-
-const std::array<const Topic*, 4> subscriptions = {&led_topic, &print_topic, &ping_topic,
-                                                   &exit_topic};
-
 // ---------------------------------------------------------------------------
 // The LED. The Pico W's own LED is on the CYW43 radio, which mm.mcu does not
-// reach, so this drives the board's GPIO LED when it reports one, otherwise
-// the GPIO settings name, and otherwise only reports the state it was told.
+// reach. The GPIO the settings name wins; otherwise the board's GPIO LED,
+// when it reports one; otherwise the app only reports the state.
 
 struct Led {
     bool available = false;
+    bool board_led = false;
     unsigned int gpio = 0;
     bool active_high = true;
     bool on = false;
@@ -162,26 +513,28 @@ struct Led {
 
 Led led;
 
+void led_write() {
+    if (led.available) (void)mm::mcu::gpio_write(led.gpio, led.on == led.active_high);
+}
+
 void led_initialize() {
+    led.available = false;
+    led.board_led = false;
     const auto board = mm::mcu::board();
-    if (board.led) {
+    if (config.led_gpio >= 0) {
+        led.gpio = static_cast<unsigned int>(config.led_gpio);
+        led.active_high = config.led_active_high;
+    } else if (board.led) {
         led.gpio = board.led->gpio;
         led.active_high = board.led->active_high;
-    } else if (settings::led_gpio >= 0) {
-        led.gpio = static_cast<unsigned int>(settings::led_gpio);
+        led.board_led = true;
     } else {
-        log("LED: none on a GPIO; /led reports state only\n");
         return;
     }
     led.available = mm::mcu::gpio_configure(led.gpio, mm::mcu::Direction::Out,
-                                            mm::mcu::Pull::None) == mm::mcu::Status::Ok &&
-                    mm::mcu::gpio_write(led.gpio, !led.active_high) == mm::mcu::Status::Ok;
+                                            mm::mcu::Pull::None) == mm::mcu::Status::Ok;
     if (!led.available) log("LED: GPIO could not be configured\n");
-}
-
-void led_set(bool on) {
-    led.on = on;
-    if (led.available) (void)mm::mcu::gpio_write(led.gpio, on == led.active_high);
+    led_write();
 }
 
 // ---------------------------------------------------------------------------
@@ -216,7 +569,7 @@ void temperature_initialize() {
     if (!thermometer.available) log("Temperature: no internal sensor\n");
 }
 
-// The temperature in hundredths of a degree.
+// The temperature in hundredths of a degree, in the configured units.
 bool temperature_centi(long& centi) {
     unsigned int count = 0;
     if (!thermometer.available ||
@@ -225,7 +578,7 @@ bool temperature_centi(long& centi) {
     const double volts = static_cast<double>(count) * thermometer.reference_mv / 1000.0 /
                          static_cast<double>(1u << thermometer.bits);
     double degrees = 27.0 - (volts - 0.706) / 0.001721;
-    if (settings::temperature_units == 'F') degrees = degrees * 9.0 / 5.0 + 32.0;
+    if (config.temperature_units == 'F') degrees = degrees * 9.0 / 5.0 + 32.0;
     centi = static_cast<long>(degrees * 100.0 + (degrees < 0 ? -0.5 : 0.5));
     return true;
 }
@@ -251,259 +604,561 @@ std::string_view centi_text(long centi, std::array<char, 16>& buffer) {
 // provider registers itself during static initialisation of another unit.
 mm::mqtt::Client& client() { return mm::mqtt::selected_client(); }
 
-bool equals_ignoring_case(std::string_view left, std::string_view right) {
-    if (left.size() != right.size()) return false;
-    for (std::size_t i = 0; i < left.size(); ++i) {
-        auto a = left[i];
-        auto b = right[i];
-        if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
-        if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
-        if (a != b) return false;
-    }
-    return true;
+struct State {
+    bool radio = false;            // the radio and MQTT initialized
+    bool connected = false;
+    unsigned long connects = 0;
+    bool attempted = false;
+    mm::mqtt::Status last_connect = mm::mqtt::Status::Ok;
+    unsigned long last_attempt_ms = 0;
+    bool temperature_valid = false;
+    long temperature_centi = 0;
+    bool temperature_sent = false; // published since the last connect
+    long sent_centi = 0;
+    unsigned long last_temperature_ms = 0;
+};
+
+State state;
+
+void log_status(std::string_view what, std::string_view where, mm::mqtt::Status status) {
+    log(what);
+    log(where);
+    log(" failed: ");
+    log(status_name(status));
+    log("\n");
 }
 
-void publish(const Topic& to, std::string_view text, bool retain = false) {
-    const auto status = client().publish(to.view(), text, Qos::AtLeastOnce, retain);
-    if (status != mm::mqtt::Status::Ok) {
-        log("Publish to ");
-        log(to.view());
-        log(" failed: ");
-        log(status_name(status));
-        log("\n");
-    }
+mm::mqtt::Status publish(std::string_view to, std::string_view text, bool retain = false) {
+    const auto status = client().publish(to, text, Qos::AtLeastOnce, retain);
+    if (status != mm::mqtt::Status::Ok) log_status("Publish to ", to, status);
+    return status;
 }
 
-void publish_led_state() { publish(led_state_topic, led.on ? "On" : "Off"); }
+void publish_led_state() {
+    if (state.connected) (void)publish(topics.led_state.view(), led.on ? "On" : "Off");
+}
 
-bool connect() {
+void led_set(bool on) {
+    led.on = on;
+    led_write();
+    publish_led_state();
+}
+
+const std::array<const Field*, 4> built_in_subscriptions = {&topics.led, &topics.print,
+                                                            &topics.ping, &topics.exit};
+
+// Connects with the current settings; the result is also kept for status.
+mm::mqtt::Status connect() {
     constexpr std::string_view offline = "0";
+    build_topics();
     mm::mqtt::Options options;
-    options.network = settings::wifi_ssid;
-    options.network_secret = settings::wifi_password;
-    options.broker = settings::broker;
-    options.port = settings::port;
-    options.client_id = settings::device_name;
-    options.username = settings::username;
-    options.password = settings::password;
-    options.keep_alive_s = 60;
-    // connect blocks, and the MCP server waits with it: keep it short.
-    options.timeout_ms = 15'000;
-    options.will = {.topic = online_topic.view(),
+    options.network = config.ssid.view();
+    options.network_secret = config.wifi_password.view();
+    options.broker = config.server.view();
+    options.port = config.port;
+    options.client_id = config.client_id.view();
+    options.username = config.username.view();
+    options.password = config.password.view();
+    options.keep_alive_s = config.keep_alive_s;
+    options.timeout_ms = connect_timeout_ms;
+    options.will = {.topic = topics.online.view(),
                     .payload = std::as_bytes(std::span<const char>{offline.data(),
                                                                    offline.size()}),
                     .qos = Qos::AtLeastOnce,
                     .retain = true};
 
     log("Connecting to ");
-    log(settings::broker);
+    log(config.server.view());
+    log(" via ");
+    log(config.ssid.view());
     log(" as ");
-    log(settings::device_name);
+    log(config.client_id.view());
     log("\n");
-    const auto status = client().connect(options);
+    (void)mm::mcu::ticks_ms(state.last_attempt_ms);
     state.attempted = true;
-    state.last_connect = status;
-    if (status != mm::mqtt::Status::Ok) {
-        log("Connect failed: ");
-        log(status_name(status));
-        log("\n");
-        return false;
-    }
-    for (const auto* subscription : subscriptions) {
-        const auto subscribed = client().subscribe(subscription->view(), Qos::AtLeastOnce);
-        if (subscribed != mm::mqtt::Status::Ok) {
-            log("Subscribe to ");
-            log(subscription->view());
-            log(" failed: ");
-            log(status_name(subscribed));
-            log("\n");
-            (void)client().disconnect();
-            return false;
+    auto status = client().connect(options);
+    if (status == mm::mqtt::Status::Ok) {
+        for (const auto* to : built_in_subscriptions) {
+            status = client().subscribe(to->view(), Qos::AtLeastOnce);
+            if (status != mm::mqtt::Status::Ok) {
+                log_status("Subscribe to ", to->view(), status);
+                break;
+            }
         }
+        for (std::size_t i = 0; status == mm::mqtt::Status::Ok && i < extra_count; ++i) {
+            status = client().subscribe(extra_topics[i].view(), Qos::AtLeastOnce);
+            if (status != mm::mqtt::Status::Ok)
+                log_status("Subscribe to ", extra_topics[i].view(), status);
+        }
+        if (status != mm::mqtt::Status::Ok) (void)client().disconnect();
+    } else {
+        log_status("Connect", "", status);
     }
-    publish(online_topic, "1", true);
-    publish_led_state();
-    ++state.connects;
-    log("Connected\n");
-    return true;
+    state.last_connect = status;
+    state.connected = status == mm::mqtt::Status::Ok;
+    if (state.connected) {
+        ++state.connects;
+        state.temperature_sent = false;   // publish the reading once connected
+        log("Connected\n");
+        (void)publish(topics.online.view(), "1", true);
+        publish_led_state();
+    }
+    return status;
 }
 
-// The client stops when asked to: it says it is offline, since a clean
-// disconnect makes the broker discard the will, then leaves.
-void stop() {
-    for (const auto* subscription : subscriptions)
-        (void)client().unsubscribe(subscription->view());
-    publish(online_topic, "0", true);
-    (void)client().disconnect();
+// A clean disconnect makes the broker discard the will, so say offline first.
+void disconnect() {
+    if (state.connected) {
+        (void)publish(topics.online.view(), "0", true);
+        (void)client().disconnect();
+        log("Disconnected\n");
+    }
+    state.connected = false;
 }
 
-// Answers one message; false when it was /exit.
-bool handle(const mm::mqtt::Message& message) {
+// Answers one message.
+void handle(const mm::mqtt::Message& message) {
     remember(message);
     const auto to = message.topic();
     const auto text = message.text();
-    if (to == led_topic.view()) {
+    if (config.log_messages) {
+        log("rx ");
+        log(to);
+        log(": ");
+        log(text.substr(0, 80));
+        log("\n");
+    }
+    if (to == topics.led.view()) {
         if (equals_ignoring_case(text, "on") || text == "1") led_set(true);
         else if (equals_ignoring_case(text, "off") || text == "0") led_set(false);
-        else return true;
-        publish_led_state();
-    } else if (to == print_topic.view()) {
+    } else if (to == topics.print.view()) {
         log("print: ");
         log(text);
         log("\n");
-    } else if (to == ping_topic.view()) {
+    } else if (to == topics.ping.view()) {
         unsigned long ticks = 0;
         (void)mm::mcu::ticks_ms(ticks);
         std::array<char, 24> digits{};
         const auto end =
             std::to_chars(digits.data(), digits.data() + digits.size(), ticks / 1000).ptr;
-        publish(uptime_topic, {digits.data(), static_cast<std::size_t>(end - digits.data())});
-    } else if (to == exit_topic.view()) {
-        return false;
+        (void)publish(topics.uptime.view(),
+                      {digits.data(), static_cast<std::size_t>(end - digits.data())});
+    } else if (to == topics.exit.view()) {
+        log("Exit requested; the connect tool resumes\n");
+        for (const auto* t : built_in_subscriptions) (void)client().unsubscribe(t->view());
+        disconnect();
+        config.auto_connect = false;
     }
-    return true;
+}
+
+void sample_temperature(unsigned long now) {
+    const unsigned long period = config.temperature_period_s * 1000ul;
+    if (state.temperature_sent && now - state.last_temperature_ms < period) return;
+    state.last_temperature_ms = now;
+    long centi = 0;
+    if (temperature_centi(centi)) {
+        state.temperature_valid = true;
+        state.temperature_centi = centi;
+        if (!state.temperature_sent || centi != state.sent_centi) {
+            state.sent_centi = centi;
+            std::array<char, 16> buffer{};
+            const auto text = centi_text(centi, buffer);
+            if (config.log_temperature) {
+                log("Temperature ");
+                log(text);
+                log("\n");
+            }
+            (void)publish(topics.temperature.view(), text);
+        }
+    }
+    state.temperature_sent = true;
 }
 
 // ---------------------------------------------------------------------------
 // MCP tools. Each reply is built in one buffer, which the server writes
 // before the next call.
 
-struct Reply {
-    std::array<char, 2560> text{};
-    std::size_t length = 0;
+std::array<char, 2560> reply_buffer{};
+Text reply{reply_buffer};
 
-    void clear() { length = 0; }
-    void add(std::string_view part) {
-        for (const char ch : part)
-            if (length < text.size()) text[length++] = ch;
-    }
-    void add_number(unsigned long value) {
-        std::array<char, 24> digits{};
-        const auto end = std::to_chars(digits.data(), digits.data() + digits.size(), value).ptr;
-        add({digits.data(), static_cast<std::size_t>(end - digits.data())});
-    }
-    [[nodiscard]] mm::mcp::ToolResult result(bool is_error = false) const {
-        return {{text.data(), length}, is_error};
-    }
-};
-
-Reply reply;
+mm::mcp::ToolResult done(bool is_error = false) { return {reply.view(), is_error}; }
 
 mm::mcp::ToolResult fail(std::string_view why) {
     reply.clear();
     reply.add(why);
-    return reply.result(true);
+    return done(true);
 }
 
 void add_temperature(long centi) {
     std::array<char, 16> buffer{};
     reply.add(centi_text(centi, buffer));
-    reply.add(settings::temperature_units == 'F' ? " F" : " C");
+    reply.add(config.temperature_units == 'F' ? " F" : " C");
 }
 
-mm::mcp::ToolResult status_tool(const mm::mcp::Arguments&, void*) {
+void add_line(std::string_view key, std::string_view value) {
+    reply.add(key);
+    reply.add(": ");
+    reply.add(value);
+    reply.add("\n");
+}
+
+void add_line_number(std::string_view key, long value) {
+    reply.add(key);
+    reply.add(": ");
+    reply.add_number(value);
+    reply.add("\n");
+}
+
+std::string_view secret(const Field& field) { return field.length == 0 ? "(empty)" : "(set)"; }
+std::string_view yes_no(bool value) { return value ? "yes" : "no"; }
+
+std::string_view settings_source() {
+    return settings_changed ? "changed, not saved"
+           : settings_saved ? "saved in flash"
+                            : "compiled defaults";
+}
+
+void add_connection_result(mm::mqtt::Status status) {
+    if (status == mm::mqtt::Status::Ok) {
+        reply.add("connected to ");
+        reply.add(config.server.view());
+    } else {
+        reply.add("connect failed: ");
+        reply.add(status_name(status));
+        reply.add(" (see wifi_status and log)");
+    }
+}
+
+// Reconnects with the current settings and keeps reconnecting.
+mm::mcp::ToolResult reconnect_reply() {
+    if (!state.radio) return fail("MQTT is unavailable on this board");
+    disconnect();
+    config.auto_connect = true;
+    const auto status = connect();
+    add_connection_result(status);
+    return done(status != mm::mqtt::Status::Ok);
+}
+
+// After a configure tool changed connection settings: kept, and with apply
+// put into effect by reconnecting.
+mm::mcp::ToolResult configured(std::string_view what, const Arguments& arguments) {
+    settings_changed = true;
+    bool apply = false;
+    (void)arguments.boolean("apply", apply);
+    reply.clear();
+    reply.add(what);
+    reply.add(" settings changed");
+    if (!apply) {
+        reply.add("; they take effect at the next connect");
+        return done();
+    }
+    reply.add("; ");
+    return reconnect_reply();
+}
+
+mm::mcp::ToolResult status_tool(const Arguments&, void*) {
     unsigned long ticks = 0;
     (void)mm::mcu::ticks_ms(ticks);
     reply.clear();
-    reply.add("mqtt: ");
-    if (state.unavailable) reply.add("unavailable");
-    else if (state.stopped) reply.add("stopped by /exit");
-    else reply.add(state.connected ? "connected" : "disconnected");
-    reply.add("\nbroker: ");
-    reply.add(settings::broker);
-    reply.add(":");
-    reply.add_number(settings::port);
-    reply.add("\nwifi: ");
-    reply.add(settings::wifi_ssid);
-    reply.add("\nclient_id: ");
-    reply.add(settings::device_name);
-    reply.add("\ntopic_prefix: ");
-    reply.add(settings::unique_topic ? topic("").view() : std::string_view{"(none)"});
-    if (state.attempted && state.last_connect != mm::mqtt::Status::Ok) {
-        reply.add("\nlast_connect: ");
-        reply.add(status_name(state.last_connect));
-    }
-    reply.add("\nconnects: ");
-    reply.add_number(state.connects);
-    reply.add("\nled: ");
-    reply.add(led.on ? "on" : "off");
-    if (!led.available) reply.add(" (state only, no GPIO LED)");
-    reply.add("\ntemperature: ");
+    add_line("mqtt", !state.radio            ? "unavailable"
+                     : state.connected        ? "connected"
+                     : config.auto_connect    ? "disconnected, reconnecting"
+                                              : "disconnected");
+    if (state.attempted && state.last_connect != mm::mqtt::Status::Ok)
+        add_line("last_connect", status_name(state.last_connect));
+    add_line_number("connects", static_cast<long>(state.connects));
+    mm::mqtt::NetworkInfo network;
+    if (client().network(network) == mm::mqtt::Status::Ok)
+        add_line("wifi", network_state_name(network.state));
+    add_line("server", config.server.view());
+    add_line("client_id", config.client_id.view());
+    add_line("led", led.on ? (led.available ? "on" : "on (state only)")
+                           : (led.available ? "off" : "off (state only)"));
+    reply.add("temperature: ");
     if (state.temperature_valid) add_temperature(state.temperature_centi);
     else reply.add("unknown");
-    reply.add("\nuptime_s: ");
-    reply.add_number(ticks / 1000);
-    reply.add("\nreceived: ");
-    reply.add_number(received_count);
-    reply.add("\ndropped: ");
-    reply.add_number(client().dropped());
-    return reply.result();
+    reply.add("\n");
+    add_line_number("uptime_s", static_cast<long>(ticks / 1000));
+    add_line_number("received", static_cast<long>(received_count));
+    add_line_number("dropped", static_cast<long>(client().dropped()));
+    add_line("settings", settings_source());
+    return done();
 }
 
-mm::mcp::ToolResult temperature_tool(const mm::mcp::Arguments&, void*) {
+mm::mcp::ToolResult get_settings_tool(const Arguments&, void*) {
+    reply.clear();
+    add_line("wifi.ssid", config.ssid.view());
+    add_line("wifi.password", secret(config.wifi_password));
+    add_line("mqtt.server", config.server.view());
+    add_line_number("mqtt.port", static_cast<long>(config.port));
+    add_line("mqtt.username",
+             config.username.length == 0 ? std::string_view{"(empty)"} : config.username.view());
+    add_line("mqtt.password", secret(config.password));
+    add_line("mqtt.client_id", config.client_id.view());
+    add_line("mqtt.unique_topic", yes_no(config.unique_topic));
+    add_line_number("mqtt.keep_alive_s", static_cast<long>(config.keep_alive_s));
+    add_line("mqtt.auto_connect", yes_no(config.auto_connect));
+    reply.add("led.gpio: ");
+    if (config.led_gpio >= 0) reply.add_number(config.led_gpio);
+    else reply.add(led.board_led ? "-1 (board LED)" : "-1 (none)");
+    reply.add("\n");
+    add_line("led.active_high", yes_no(config.led_active_high));
+    add_line_number("temperature.period_s", static_cast<long>(config.temperature_period_s));
+    add_line("temperature.units", {&config.temperature_units, 1});
+    add_line("log.temperature", yes_no(config.log_temperature));
+    add_line("log.messages", yes_no(config.log_messages));
+    reply.add("subscriptions:");
+    if (extra_count == 0) reply.add(" (none added)");
+    for (std::size_t i = 0; i < extra_count; ++i) {
+        reply.add(" ");
+        reply.add(extra_topics[i].view());
+    }
+    reply.add("\n");
+    add_line("source", settings_source());
+    return done();
+}
+
+mm::mcp::ToolResult configure_wifi_tool(const Arguments& arguments, void*) {
+    static Config candidate;
+    candidate = config;
+    if (const auto e = apply_wifi(arguments, candidate); !e.empty()) return fail(e);
+    config = candidate;
+    return configured("Wi-Fi", arguments);
+}
+
+mm::mcp::ToolResult configure_mqtt_tool(const Arguments& arguments, void*) {
+    static Config candidate;
+    candidate = config;
+    if (const auto e = apply_mqtt(arguments, candidate); !e.empty()) return fail(e);
+    config = candidate;
+    return configured("MQTT", arguments);
+}
+
+mm::mcp::ToolResult configure_led_tool(const Arguments& arguments, void*) {
+    static Config candidate;
+    candidate = config;
+    if (const auto e = apply_led(arguments, candidate); !e.empty()) return fail(e);
+    config = candidate;
+    settings_changed = true;
+    led_initialize();
+    reply.clear();
+    if (led.available) {
+        reply.add("LED on GPIO ");
+        reply.add_number(led.gpio);
+        reply.add(led.active_high ? ", active high" : ", active low");
+    } else {
+        reply.add("no GPIO LED: /led and set_led report state only");
+    }
+    return done();
+}
+
+mm::mcp::ToolResult configure_temperature_tool(const Arguments& arguments, void*) {
+    static Config candidate;
+    candidate = config;
+    if (const auto e = apply_temperature(arguments, candidate); !e.empty()) return fail(e);
+    const bool units_changed = candidate.temperature_units != config.temperature_units;
+    config = candidate;
+    settings_changed = true;
+    if (units_changed) {
+        state.temperature_valid = false;
+        state.temperature_sent = false;   // publish in the new units soon
+    }
+    reply.clear();
+    reply.add("temperature every ");
+    reply.add_number(config.temperature_period_s);
+    reply.add(" s in ");
+    reply.add({&config.temperature_units, 1});
+    return done();
+}
+
+mm::mcp::ToolResult configure_log_tool(const Arguments& arguments, void*) {
+    static Config candidate;
+    candidate = config;
+    if (const auto e = apply_log(arguments, candidate); !e.empty()) return fail(e);
+    config = candidate;
+    settings_changed = true;
+    reply.clear();
+    reply.add("logging temperature ");
+    reply.add(yes_no(config.log_temperature));
+    reply.add(", messages ");
+    reply.add(yes_no(config.log_messages));
+    return done();
+}
+
+mm::mcp::ToolResult save_settings_tool(const Arguments&, void*) {
+    if (const auto e = save(config); !e.empty()) return fail(e);
+    settings_saved = true;
+    settings_changed = false;
+    reply.clear();
+    reply.add("settings saved to flash; they load at the next start");
+    return done();
+}
+
+mm::mcp::ToolResult reset_settings_tool(const Arguments&, void*) {
+    if (storage_mounted) {
+        const auto removed = mm::fs::remove(settings_path);
+        if (removed != mm::fs::Status::Ok && removed != mm::fs::Status::NotFound)
+            return fail("cannot remove the saved settings");
+    }
+    load_defaults(config);
+    settings_saved = false;
+    settings_changed = false;
+    led_initialize();
+    reply.clear();
+    reply.add("saved settings removed and compiled defaults restored; connection "
+              "settings take effect at the next connect");
+    return done();
+}
+
+mm::mcp::ToolResult connect_tool(const Arguments&, void*) {
+    reply.clear();
+    return reconnect_reply();
+}
+
+mm::mcp::ToolResult disconnect_tool(const Arguments&, void*) {
+    config.auto_connect = false;
+    const bool was = state.connected;
+    disconnect();
+    reply.clear();
+    reply.add(was ? "disconnected; connect resumes"
+                  : "not connected; reconnecting stopped");
+    return done();
+}
+
+mm::mcp::ToolResult wifi_status_tool(const Arguments&, void*) {
+    mm::mqtt::NetworkInfo network;
+    const auto status = client().network(network);
+    if (status != mm::mqtt::Status::Ok) return fail(status_name(status));
+    reply.clear();
+    add_line("state", network_state_name(network.state));
+    add_line("network",
+             network.name().empty() ? std::string_view{"(none joined)"} : network.name());
+    if (network.state == mm::mqtt::NetworkState::Up) {
+        reply.add("address: ");
+        for (std::size_t i = 0; i < network.address.size(); ++i) {
+            if (i != 0) reply.add(".");
+            reply.add_number(network.address[i]);
+        }
+        reply.add("\n");
+    }
+    if (network.rssi_known) {
+        reply.add("rssi: ");
+        reply.add_number(network.rssi_dbm);
+        reply.add(" dBm\n");
+    }
+    add_line("configured", config.ssid.view());
+    return done();
+}
+
+mm::mcp::ToolResult wifi_disconnect_tool(const Arguments&, void*) {
+    if (!state.radio) return fail("MQTT is unavailable on this board");
+    config.auto_connect = false;
+    disconnect();
+    const auto status = client().leave_network();
+    if (status != mm::mqtt::Status::Ok) return fail(status_name(status));
+    log("Left Wi-Fi\n");
+    reply.clear();
+    reply.add("left the Wi-Fi network; connect joins again");
+    return done();
+}
+
+bool read_topic(const Arguments& arguments, Field& to) {
+    return read_field(arguments, "topic", to, 1, mm::mqtt::max_topic_length, "x").empty() &&
+           to.length != 0;
+}
+
+mm::mcp::ToolResult subscribe_tool(const Arguments& arguments, void*) {
+    Field to;
+    if (!read_topic(arguments, to)) return fail("topic must be 1 to 128 bytes");
+    for (std::size_t i = 0; i < extra_count; ++i)
+        if (extra_topics[i].view() == to.view()) return fail("already subscribed");
+    if (extra_count == extra_topics.size()) return fail("at most four added subscriptions");
+    if (state.connected) {
+        const auto status = client().subscribe(to.view(), Qos::AtLeastOnce);
+        if (status != mm::mqtt::Status::Ok) return fail(status_name(status));
+    }
+    extra_topics[extra_count++] = to;
+    reply.clear();
+    reply.add("subscribed to ");
+    reply.add(to.view());
+    if (!state.connected) reply.add(" from the next connect");
+    reply.add("; read with messages");
+    return done();
+}
+
+mm::mcp::ToolResult unsubscribe_tool(const Arguments& arguments, void*) {
+    Field to;
+    if (!read_topic(arguments, to)) return fail("topic must be 1 to 128 bytes");
+    for (std::size_t i = 0; i < extra_count; ++i) {
+        if (extra_topics[i].view() != to.view()) continue;
+        if (state.connected) (void)client().unsubscribe(to.view());
+        for (std::size_t j = i + 1; j < extra_count; ++j) extra_topics[j - 1] = extra_topics[j];
+        --extra_count;
+        reply.clear();
+        reply.add("unsubscribed from ");
+        reply.add(to.view());
+        return done();
+    }
+    return fail("not an added subscription; the built-in topics stay subscribed");
+}
+
+mm::mcp::ToolResult temperature_tool(const Arguments&, void*) {
     long centi = 0;
     if (!temperature_centi(centi)) return fail("no temperature sensor reading");
     state.temperature_valid = true;
     state.temperature_centi = centi;
     reply.clear();
     add_temperature(centi);
-    return reply.result();
+    return done();
 }
 
-mm::mcp::ToolResult led_tool(const mm::mcp::Arguments& arguments, void*) {
+mm::mcp::ToolResult led_tool(const Arguments& arguments, void*) {
     bool on = false;
-    if (arguments.boolean("on", on) != mm::mcp::Status::Ok)
-        return fail("on must be true or false");
+    if (arguments.boolean("on", on) != Status::Ok) return fail("on must be true or false");
     led_set(on);
-    if (state.connected) publish_led_state();
     reply.clear();
     reply.add(on ? "LED on" : "LED off");
     if (!led.available) reply.add(" (no GPIO LED: state only)");
-    return reply.result();
+    return done();
 }
 
-mm::mcp::ToolResult publish_tool(const mm::mcp::Arguments& arguments, void*) {
+mm::mcp::ToolResult publish_tool(const Arguments& arguments, void*) {
     // Static, as every large buffer here is: the Pico's main stack is 2 KB.
-    static std::array<char, mm::mqtt::max_topic_length> to{};
     static std::array<char, mm::mqtt::max_payload_length> message{};
-    std::size_t to_length = 0;
+    Field to;
+    if (!read_topic(arguments, to)) return fail("topic must be 1 to 128 bytes");
     std::size_t message_length = 0;
-    if (arguments.string("topic", to, to_length) != mm::mcp::Status::Ok || to_length == 0)
-        return fail("topic must be a non-empty string of at most 128 bytes");
     const auto has_message = arguments.string("message", message, message_length);
-    if (has_message != mm::mcp::Status::Ok && has_message != mm::mcp::Status::NotFound)
+    if (has_message != Status::Ok && has_message != Status::NotFound)
         return fail("message must be a string of at most 512 bytes");
     bool retain = false;
-    const auto has_retain = arguments.boolean("retain", retain);
-    if (has_retain != mm::mcp::Status::Ok && has_retain != mm::mcp::Status::NotFound)
+    if (!read_flag(arguments, "retain", retain, "invalid").empty())
         return fail("retain must be true or false");
     if (!state.connected) return fail("not connected to the broker");
-    const std::string_view topic_text{to.data(), to_length};
-    const auto status = client().publish(topic_text, {message.data(), message_length},
+    const auto status = client().publish(to.view(), {message.data(), message_length},
                                          Qos::AtLeastOnce, retain);
     if (status != mm::mqtt::Status::Ok) {
         reply.clear();
         reply.add("publish failed: ");
         reply.add(status_name(status));
-        return reply.result(true);
+        return done(true);
     }
     reply.clear();
     reply.add("published ");
-    reply.add_number(message_length);
+    reply.add_number(static_cast<long>(message_length));
     reply.add(" bytes to ");
-    reply.add(topic_text);
-    return reply.result();
+    reply.add(to.view());
+    return done();
 }
 
-mm::mcp::ToolResult messages_tool(const mm::mcp::Arguments&, void*) {
+mm::mcp::ToolResult messages_tool(const Arguments&, void*) {
     reply.clear();
     if (received_count == 0) {
         reply.add("no messages received");
-        return reply.result();
+        return done();
     }
-    // Oldest first.
-    const auto first = (received_next + received_ring.size() - received_count) %
-                       received_ring.size();
+    const auto first =
+        (received_next + received_ring.size() - received_count) % received_ring.size();
     for (std::size_t i = 0; i < received_count; ++i) {
         const auto& item = received_ring[(first + i) % received_ring.size()];
         reply.add({item.topic.data(), item.topic_length});
@@ -512,60 +1167,160 @@ mm::mcp::ToolResult messages_tool(const mm::mcp::Arguments&, void*) {
         if (item.truncated) reply.add(" ...");
         reply.add("\n");
     }
-    return reply.result();
+    return done();
 }
 
-mm::mcp::ToolResult log_tool(const mm::mcp::Arguments&, void*) {
+mm::mcp::ToolResult log_tool(const Arguments&, void*) {
     reply.clear();
     if (log_ring.wrapped) {
         reply.add("...");
         reply.add({log_ring.text.data() + log_ring.next, log_ring.text.size() - log_ring.next});
     }
     reply.add({log_ring.text.data(), log_ring.next});
-    return reply.result();
+    if (reply.length == 0) reply.add("(empty)");
+    return done();
+}
+
+mm::mcp::ToolResult clear_log_tool(const Arguments&, void*) {
+    log_ring.next = 0;
+    log_ring.wrapped = false;
+    reply.clear();
+    reply.add("log cleared");
+    return done();
 }
 
 constexpr std::string_view no_arguments = R"({"type":"object","properties":{}})";
+constexpr std::string_view topic_argument =
+    R"({"type":"object","properties":{"topic":)"
+    R"({"type":"string","minLength":1,"maxLength":128}},"required":["topic"]})";
 
-std::array<mm::mcp::Tool, 6> tools{};
+constexpr std::size_t tool_count = 21;
+std::array<mm::mcp::Tool, tool_count> tools{};
 std::array<char, 1024> line{};
 
-void add_tools(mm::mcp::Server& server) {
-    (void)server.add_tool({.name = "status",
-                           .description = "MQTT connection, broker, Wi-Fi network, client ID, "
-                                          "LED, last temperature, uptime, and message counts.",
-                           .input_schema = no_arguments,
-                           .handler = &status_tool});
-    (void)server.add_tool({.name = "read_temperature",
-                           .description = "Read the chip's internal temperature sensor now.",
-                           .input_schema = no_arguments,
-                           .handler = &temperature_tool});
-    (void)server.add_tool({.name = "set_led",
-                           .description = "Turn the LED on or off, and publish /led/state "
-                                          "when connected.",
-                           .input_schema = R"({"type":"object","properties":{"on":)"
-                                           R"({"type":"boolean"}},"required":["on"]})",
-                           .handler = &led_tool});
-    (void)server.add_tool({.name = "publish",
-                           .description = "Publish a message to an MQTT topic, exactly as "
-                                          "named (no device prefix), at QoS 1.",
-                           .input_schema =
-                               R"({"type":"object","properties":{)"
-                               R"("topic":{"type":"string","maxLength":128},)"
-                               R"("message":{"type":"string","maxLength":512},)"
-                               R"("retain":{"type":"boolean"}},"required":["topic"]})",
-                           .handler = &publish_tool});
-    (void)server.add_tool({.name = "messages",
-                           .description = "The last eight MQTT messages received on the "
-                                          "subscribed topics, oldest first.",
-                           .input_schema = no_arguments,
-                           .handler = &messages_tool});
-    (void)server.add_tool({.name = "log",
-                           .description = "The client's recent log: connects, failures, "
-                                          "temperatures, and /print text.",
-                           .input_schema = no_arguments,
-                           .handler = &log_tool});
-}
+const std::array<mm::mcp::Tool, tool_count> tool_table = {{
+    {.name = "status",
+     .description = "Connection and Wi-Fi state, server, client ID, LED, last "
+                    "temperature, uptime, message counts, and where the settings "
+                    "came from.",
+     .input_schema = no_arguments,
+     .handler = &status_tool},
+    {.name = "get_settings",
+     .description = "Every Wi-Fi, MQTT, LED, temperature, and log setting; passwords "
+                    "are shown only as set or empty.",
+     .input_schema = no_arguments,
+     .handler = &get_settings_tool},
+    {.name = "configure_wifi",
+     .description = "Change the Wi-Fi network; omitted fields stay. Takes effect at "
+                    "the next connect, or now with apply. save_settings keeps it.",
+     .input_schema = R"({"type":"object","properties":{)"
+                     R"("ssid":{"type":"string","minLength":1,"maxLength":32},)"
+                     R"("password":{"type":"string","maxLength":63,"description":)"
+                     R"("8 to 63 characters, or empty for an open network"},)"
+                     R"("apply":{"type":"boolean","description":"reconnect now"}}})",
+     .handler = &configure_wifi_tool},
+    {.name = "configure_mqtt",
+     .description = "Change broker and client settings; omitted fields stay. Takes "
+                    "effect at the next connect, or now with apply.",
+     .input_schema = R"({"type":"object","properties":{)"
+                     R"("server":{"type":"string","minLength":1,"maxLength":128},)"
+                     R"("port":{"type":"integer","minimum":1,"maximum":65535},)"
+                     R"("username":{"type":"string","maxLength":64},)"
+                     R"("password":{"type":"string","maxLength":64},)"
+                     R"("client_id":{"type":"string","minLength":1,"maxLength":64},)"
+                     R"("unique_topic":{"type":"boolean","description":)"
+                     R"("prefix topics with the client ID"},)"
+                     R"("keep_alive_s":{"type":"integer","minimum":0,"maximum":65535},)"
+                     R"("apply":{"type":"boolean","description":"reconnect now"}}})",
+     .handler = &configure_mqtt_tool},
+    {.name = "configure_led",
+     .description = "Choose the LED's GPIO (-1: the board's own GPIO LED, or none) and "
+                    "its polarity. Takes effect now.",
+     .input_schema = R"({"type":"object","properties":{)"
+                     R"("gpio":{"type":"integer","minimum":-1,"maximum":47},)"
+                     R"("active_high":{"type":"boolean"}}})",
+     .handler = &configure_led_tool},
+    {.name = "configure_temperature",
+     .description = "Set how often the temperature is sampled, and published when it "
+                    "changes, and its units. Takes effect now.",
+     .input_schema = R"({"type":"object","properties":{)"
+                     R"("period_s":{"type":"integer","minimum":1,"maximum":3600},)"
+                     R"("units":{"type":"string","enum":["C","F"]}}})",
+     .handler = &configure_temperature_tool},
+    {.name = "configure_log",
+     .description = "Choose what the log records besides connects, failures, and /print "
+                    "text: temperature readings and received messages.",
+     .input_schema = R"({"type":"object","properties":{)"
+                     R"("temperature":{"type":"boolean"},)"
+                     R"("messages":{"type":"boolean"}}})",
+     .handler = &configure_log_tool},
+    {.name = "save_settings",
+     .description = "Store the current settings in flash; they load at the next start. "
+                    "Passwords are stored in plain text.",
+     .input_schema = no_arguments,
+     .handler = &save_settings_tool},
+    {.name = "reset_settings",
+     .description = "Remove the saved settings and return to the compiled defaults.",
+     .input_schema = no_arguments,
+     .handler = &reset_settings_tool},
+    {.name = "connect",
+     .description = "Connect, or reconnect, with the current settings, joining Wi-Fi as "
+                    "needed, and keep reconnecting if it drops. Waits up to 15 s.",
+     .input_schema = no_arguments,
+     .handler = &connect_tool},
+    {.name = "disconnect",
+     .description = "Publish 0 on /online, disconnect from the broker, and stop "
+                    "reconnecting. Wi-Fi stays joined.",
+     .input_schema = no_arguments,
+     .handler = &disconnect_tool},
+    {.name = "wifi_status",
+     .description = "Wi-Fi state, the network joined, IP address, and signal strength.",
+     .input_schema = no_arguments,
+     .handler = &wifi_status_tool},
+    {.name = "wifi_disconnect",
+     .description = "Disconnect from the broker and leave the Wi-Fi network; connect "
+                    "joins again.",
+     .input_schema = no_arguments,
+     .handler = &wifi_disconnect_tool},
+    {.name = "subscribe",
+     .description = "Subscribe to another topic, as named, wildcards allowed; up to four, "
+                    "kept across reconnects. Read them with messages.",
+     .input_schema = topic_argument,
+     .handler = &subscribe_tool},
+    {.name = "unsubscribe",
+     .description = "Remove a topic added with subscribe.",
+     .input_schema = topic_argument,
+     .handler = &unsubscribe_tool},
+    {.name = "publish",
+     .description = "Publish a message to an MQTT topic, exactly as named, at QoS 1.",
+     .input_schema = R"({"type":"object","properties":{)"
+                     R"("topic":{"type":"string","minLength":1,"maxLength":128},)"
+                     R"("message":{"type":"string","maxLength":512},)"
+                     R"("retain":{"type":"boolean"}},"required":["topic"]})",
+     .handler = &publish_tool},
+    {.name = "read_temperature",
+     .description = "Read the chip's internal temperature sensor now.",
+     .input_schema = no_arguments,
+     .handler = &temperature_tool},
+    {.name = "set_led",
+     .description = "Turn the LED on or off, and publish /led/state when connected.",
+     .input_schema = R"({"type":"object","properties":{"on":{"type":"boolean"}},)"
+                     R"("required":["on"]})",
+     .handler = &led_tool},
+    {.name = "messages",
+     .description = "The last eight MQTT messages received, oldest first.",
+     .input_schema = no_arguments,
+     .handler = &messages_tool},
+    {.name = "log",
+     .description = "The recent log (2 KB): connects, failures, /print text, and what "
+                    "configure_log enables.",
+     .input_schema = no_arguments,
+     .handler = &log_tool},
+    {.name = "clear_log",
+     .description = "Empty the log.",
+     .input_schema = no_arguments,
+     .handler = &clear_log_tool},
+}};
 
 }  // namespace
 
@@ -577,77 +1332,64 @@ int main() {
     const bool serving = console.initialize() == mm::stdio::Status::Ok;
     static mm::mcp::Server server{tools, line, console};
     server.set_identity({.name = "mqttclient",
-                         .version = "0.1.0",
-                         .instructions = "A Pico W MQTT client. Use status first; "
-                                         "publish sends to any topic."});
-    add_tools(server);
+                         .version = "0.2.0",
+                         .instructions = "A Pico W MQTT client. Start with status and "
+                                         "get_settings. configure_* changes settings, "
+                                         "connect applies them, save_settings keeps them."});
+    for (const auto& tool : tool_table)
+        if (server.add_tool(tool) != Status::Ok) log("MCP: a tool did not register\n");
+
+    load_defaults(config);
+    storage_mounted = mm::fs::local::mount(settings_mount) == mm::fs::Status::Ok;
+    if (storage_mounted) {
+        const auto loaded = load_saved(config);
+        if (loaded.empty()) {
+            settings_saved = true;
+            log("Settings loaded from flash\n");
+        } else if (loaded != "none") {
+            log("Saved settings ignored: ");
+            log(loaded);
+            log("\n");
+        }
+    } else {
+        log("No flash file system: settings cannot be saved\n");
+    }
 
     const auto initialized = client().initialize();
-    if (initialized != mm::mqtt::Status::Ok) {
+    state.radio = initialized == mm::mqtt::Status::Ok;
+    if (!state.radio) {
         log("MQTT unavailable: ");
         log(status_name(initialized));
         log("\n");
-        state.unavailable = true;
-        state.stopped = true;
     }
     led_initialize();
     temperature_initialize();
-
-    unsigned long last_attempt = 0;
-    unsigned long last_temperature = 0;
-    bool temperature_sent = false;
-    long sent_centi = 0;
 
     while (true) {
         // A reply the host does not take is TransportError: nobody is
         // listening, which is not a reason to stop.
         if (serving) (void)server.poll();
         (void)mm::mcu::delay_ms(poll_period_ms);
-        if (state.stopped) continue;   // MCP only, after /exit
+        if (!state.radio) continue;
 
         unsigned long now = 0;
         (void)mm::mcu::ticks_ms(now);
 
         if (!state.connected) {
-            if (state.attempted && now - last_attempt < reconnect_period_ms) continue;
-            last_attempt = now;
-            state.connected = connect();
-            temperature_sent = false;   // publish the reading once connected
+            if (!config.auto_connect) continue;
+            if (state.attempted && now - state.last_attempt_ms < reconnect_period_ms) continue;
+            (void)connect();
             continue;
         }
 
         static mm::mqtt::Message message;
         bool received = false;
-        while (client().receive(message, received) == mm::mqtt::Status::Ok && received) {
-            if (!handle(message)) {
-                log("Exit requested\n");
-                stop();
-                state.connected = false;
-                state.stopped = true;
-                log("MQTT stopped; MCP still served\n");
-                break;
-            }
-        }
-        if (state.stopped) continue;
+        while (state.connected &&
+               client().receive(message, received) == mm::mqtt::Status::Ok && received)
+            handle(message);
+        if (!state.connected) continue;
 
-        if (!temperature_sent || now - last_temperature >= temperature_period_ms) {
-            last_temperature = now;
-            long centi = 0;
-            if (temperature_centi(centi)) {
-                state.temperature_valid = true;
-                state.temperature_centi = centi;
-                if (!temperature_sent || centi != sent_centi) {
-                    sent_centi = centi;
-                    std::array<char, 16> buffer{};
-                    const auto text = centi_text(centi, buffer);
-                    log("Temperature ");
-                    log(text);
-                    log("\n");
-                    publish(temperature_topic, text);
-                }
-            }
-            temperature_sent = true;
-        }
+        sample_temperature(now);
 
         bool still = false;
         if (client().connected(still) != mm::mqtt::Status::Ok || !still) {

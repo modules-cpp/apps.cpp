@@ -10,25 +10,26 @@ MQTTClient is the Pico SDK `pico_w/wifi/mqtt` example rebuilt on modules.cpp's
 | Topic          | Direction | Payload                                              |
 |----------------|-----------|------------------------------------------------------|
 | `/online`      | publish   | `1` once connected (retained); the will sets `0`     |
-| `/temperature` | publish   | chip temperature, e.g. `21.50`, every 10 s if changed |
+| `/temperature` | publish   | chip temperature, e.g. `21.50`, every 10 s (settable) if changed |
 | `/led`         | subscribe | `on`, `off`, `1`, `0` (case-insensitive)             |
 | `/led/state`   | publish   | `On` or `Off`, after every `/led` and on connect     |
 | `/print`       | subscribe | added to the log (see the `log` tool)                |
 | `/ping`        | subscribe | anything; answered on `/uptime`                      |
 | `/uptime`      | publish   | seconds since boot                                   |
-| `/exit`        | subscribe | anything; unsubscribe, publish `0` on `/online`, stop MQTT |
+| `/exit`        | subscribe | anything; unsubscribe, publish `0` on `/online`, disconnect |
 
 With `MQTT_UNIQUE_TOPIC=1` every topic is prefixed with the device name, for
 example `/pico1/led`, so several boards can share a broker.
 
 If the connection drops, the client tries to reconnect every five seconds.
-After `/exit` the client stops MQTT but keeps serving MCP.
+After `/exit` the client disconnects and stops reconnecting; the MCP
+`connect` tool starts it again.
 
 **The LED.** The Pico W's onboard LED is wired to the CYW43 radio, not to an
-RP2040 GPIO, and `mm.mcu` cannot drive it. MQTTClient drives the board's
-GPIO LED when the board reports one. Otherwise it drives the GPIO you name
-with `MQTT_LED_GPIO`, or, with neither, it only reports the state it was
-sent.
+RP2040 GPIO, and `mm.mcu` cannot drive it. MQTTClient drives the GPIO named
+by `MQTT_LED_GPIO` or the `configure_led` tool. Otherwise it uses the board's
+GPIO LED, when the board reports one. With neither, it only reports the
+state it was sent.
 
 **The temperature** comes from the chip's internal sensor on its own ADC
 channel, converted with the datasheet formula (27 °C at 0.706 V, −1.721 mV
@@ -40,19 +41,66 @@ The USB console is a Model Context Protocol server, using modules.cpp's
 `mm.mcp` over stdio: newline-delimited JSON-RPC 2.0. An MCP client on the
 host, such as an AI assistant, can then inspect and drive the client:
 
-| Tool               | Arguments                                     | Does |
-|--------------------|-----------------------------------------------|------|
-| `status`           | none                                          | MQTT state, broker, Wi-Fi network, client ID, LED, last temperature, uptime, message counts |
-| `read_temperature` | none                                          | reads the sensor now |
-| `set_led`          | `on` (boolean)                                | sets the LED; publishes `/led/state` when connected |
+**Status and actions**
+
+| Tool               | Arguments                                      | Does |
+|--------------------|------------------------------------------------|------|
+| `status`           | none                                           | connection and Wi-Fi state, server, client ID, LED, last temperature, uptime, message counts, where the settings came from |
+| `connect`          | none                                           | connects, or reconnects, with the current settings, joining Wi-Fi as needed; reconnecting resumes |
+| `disconnect`       | none                                           | publishes `0` on `/online`, disconnects, stops reconnecting; Wi-Fi stays joined |
+| `wifi_status`      | none                                           | Wi-Fi state, network joined, IP address, RSSI |
+| `wifi_disconnect`  | none                                           | disconnects and leaves Wi-Fi; `connect` joins again |
+| `subscribe`        | `topic`                                        | subscribes to another topic (wildcards allowed), up to four, kept across reconnects |
+| `unsubscribe`      | `topic`                                        | removes a topic added with `subscribe` |
 | `publish`          | `topic`, optional `message`, optional `retain` | publishes at QoS 1, to the topic exactly as named |
-| `messages`         | none                                          | the last eight received messages, oldest first |
-| `log`              | none                                          | the recent log: connects, failures, temperatures, `/print` text |
+| `messages`         | none                                           | the last eight received messages, oldest first |
+| `read_temperature` | none                                           | reads the sensor now |
+| `set_led`          | `on`                                           | sets the LED; publishes `/led/state` when connected |
+| `log`              | none                                           | the recent log |
+| `clear_log`        | none                                           | empties the log |
+
+**Settings**
+
+| Tool                    | Arguments (all optional)                                                        | Takes effect |
+|-------------------------|---------------------------------------------------------------------------------|--------------|
+| `get_settings`          | none                                                                            | lists every setting; passwords show only as set or empty |
+| `configure_wifi`        | `ssid`, `password`, `apply`                                                     | at the next connect, or now with `apply: true` |
+| `configure_mqtt`        | `server`, `port`, `username`, `password`, `client_id`, `unique_topic`, `keep_alive_s`, `apply` | at the next connect, or now with `apply: true` |
+| `configure_led`         | `gpio` (-1: the board's GPIO LED, or none), `active_high`                       | now |
+| `configure_temperature` | `period_s` (1 to 3600), `units` (`C` or `F`)                                     | now |
+| `configure_log`         | `temperature`, `messages`: whether to log readings and received messages        | now |
+| `save_settings`         | none                                                                            | stores the settings in flash; they load at the next start |
+| `reset_settings`        | none                                                                            | removes the saved settings, back to the compiled defaults |
+
+Settings start from the compiled ones (`settings.hpp`). Saved settings, if
+any, replace them at start. Changes made with the configure tools last
+until restart unless you call `save_settings`. They are checked the same way
+the configure script checks them, and a call that fails changes nothing.
+A typical session:
+
+```text
+configure_wifi   {"ssid": "lab", "password": "lab-passphrase"}
+configure_mqtt   {"server": "10.0.0.5", "client_id": "pico7", "apply": true}
+wifi_status      {}
+save_settings    {}
+```
+
+Changing the network with `connect` or `apply` leaves the current one and
+joins the new one. If that fails, `status`, `wifi_status`, and `log` say
+why: network not found, passphrase refused, broker refused.
+
+Saved settings are a JSON file, `/cfg/mqttclient.json`, in the board's
+flash file system (the top 256 KB of flash, which reflashing the app keeps).
+**Passwords are stored there in plain text**, so anyone who can read the
+board's flash can recover them. `reset_settings` removes the file. Flash
+writes pause interrupts briefly, so the radio waits a few milliseconds
+during `save_settings`.
 
 The console carries only the protocol, so the client writes nothing else
 there. Its log is kept in RAM (the most recent 2 KB) and read with `log`.
 Tools are answered between other work. While a connection attempt is
-running, which can take up to 15 seconds, calls wait for it to finish.
+running, which can take up to 15 seconds, calls wait for it to finish. The
+automatic attempts after a lost connection run every five seconds.
 
 An MCP client launches a stdio server as a command, so bridge the USB serial
 device to standard input and output with `socat`. Raw mode without echo
@@ -90,7 +138,8 @@ use it at a time, so close any serial terminal first.
 
 ## Configure, build, flash
 
-Settings are compiled in. `scripts/configure_pico_w_mqttclient.sh` writes them
+The settings below are compiled in as defaults; the MCP tools can change
+and save them at run time. `scripts/configure_pico_w_mqttclient.sh` writes them
 to `MQTTClient/settings.hpp` from the environment and then configures the
 board:
 
