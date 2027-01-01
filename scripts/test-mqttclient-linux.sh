@@ -43,7 +43,7 @@ if [ ! -x "$binary" ]; then
         "scripts/configure_linux_mqttclient.sh, then build in MQTTClient/" >&2
     exit 65
 fi
-for tool in mosquitto_sub mosquitto_pub pgrep; do
+for tool in mosquitto_sub mosquitto_pub openssl awk pgrep; do
     if ! command -v "$tool" > /dev/null 2>&1; then
         echo "test-mqttclient-linux: $tool is not installed" >&2
         exit 65
@@ -77,30 +77,108 @@ interrupted() {
 trap interrupted INT TERM
 
 # ---------------------------------------------------------------------------
-# The broker: a daemon on a port derived from the clock, retried on a clash.
+# Test certificates (EC P-256) and the private broker with plain, TLS, and
+# mutual-TLS listeners.
+
+cat > "$work/openssl.cnf" <<'EOF'
+[ca]
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,keyCertSign,cRLSign
+[server]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:broker.example
+[client]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature
+extendedKeyUsage = clientAuth
+EOF
+
+issue_ca() { # PREFIX CN
+    openssl ecparam -name prime256v1 -genkey -noout -out "$work/$1.key" 2> /dev/null &&
+        openssl req -new -x509 -key "$work/$1.key" -subj "/CN=$2" -days 2 \
+            -config "$work/openssl.cnf" -extensions ca -out "$work/$1.pem" 2> /dev/null
+}
+
+issue_leaf() { # PREFIX CN CA_PREFIX EXT
+    openssl ecparam -name prime256v1 -genkey -noout -out "$work/$1.key" 2> /dev/null &&
+        openssl req -new -key "$work/$1.key" -subj "/CN=$2" -out "$work/$1.csr" 2> /dev/null &&
+        openssl x509 -req -in "$work/$1.csr" -CA "$work/$3.pem" -CAkey "$work/$3.key" \
+            -CAcreateserial -days 2 -extfile "$work/openssl.cnf" -extensions "$4" \
+            -out "$work/$1.pem" 2> /dev/null
+}
+
+if ! issue_ca ca "MQTTClient Test CA" ||
+   ! issue_ca other-ca "MQTTClient Foreign CA" ||
+   ! issue_leaf server "broker.example" ca server ||
+   ! issue_leaf client "device-01" ca client ||
+   ! issue_leaf bad-client "intruder" other-ca client; then
+    echo "test-mqttclient-linux: failed to generate test TLS certificates" >&2
+    cleanup
+    exit 65
+fi
+
+json_pem() {
+    tr -d '\015' < "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | awk '{ printf "%s\\n", $0 }'
+}
+
+ca_json=$(json_pem "$work/ca.pem")
+other_ca_json=$(json_pem "$work/other-ca.pem")
+client_cert_json=$(json_pem "$work/client.pem")
+client_key_json=$(json_pem "$work/client.key")
+bad_cert_json=$(json_pem "$work/bad-client.pem")
+bad_key_json=$(json_pem "$work/bad-client.key")
 
 cp /usr/sbin/mosquitto "$work/broker"
 port=
+tls_port=
+mtls_port=
 for attempt in 1 2 3 4 5; do
     seed=$(date +%s%N)
-    candidate=$((20000 + seed % 40000))
+    candidate=$((20000 + seed % 35000))
+    candidate_tls=$((candidate + 1))
+    candidate_mtls=$((candidate + 2))
     cat > "$work/broker.conf" <<EOF
-listener $candidate $host
 allow_anonymous true
 persistence false
 pid_file $work/broker.pid
 log_dest file $work/broker.log
+
+listener $candidate $host
+
+listener $candidate_tls $host
+cafile $work/ca.pem
+certfile $work/server.pem
+keyfile $work/server.key
+
+listener $candidate_mtls $host
+cafile $work/ca.pem
+certfile $work/server.pem
+keyfile $work/server.key
+require_certificate true
 EOF
     rm -f "$work/broker.pid"
     "$work/broker" -c "$work/broker.conf" -d 2> /dev/null || true
     for _ in 1 2 3 4 5 6 7 8 9 10; do
-        if mosquitto_pub -h "$host" -p "$candidate" -t probe -n > /dev/null 2>&1; then
+        if mosquitto_pub -h "$host" -p "$candidate" -t probe -n > /dev/null 2>&1 &&
+           mosquitto_pub -h "$host" -p "$candidate_tls" --cafile "$work/ca.pem" \
+               --insecure -t probe -n > /dev/null 2>&1 &&
+           mosquitto_pub -h "$host" -p "$candidate_mtls" --cafile "$work/ca.pem" \
+               --cert "$work/client.pem" --key "$work/client.key" --insecure \
+               -t probe -n > /dev/null 2>&1; then
             port=$candidate
+            tls_port=$candidate_tls
+            mtls_port=$candidate_mtls
             break
         fi
         sleep 0.2
     done
     if [ -n "$port" ]; then break; fi
+    if [ -f "$work/broker.pid" ]; then
+        kill "$(cat "$work/broker.pid")" 2> /dev/null || true
+        sleep 0.2
+    fi
 done
 if [ -z "$port" ]; then
     echo "test-mqttclient-linux: the private broker did not start; its log:" >&2
@@ -138,6 +216,15 @@ initialize() {
 }
 outside() {        # TOPIC MESSAGE: publish as another client would
     mosquitto_pub -h "$host" -p "$port" -t "$1" -m "$2" > /dev/null 2>&1
+}
+outside_tls() {    # TOPIC MESSAGE: publish over the TLS listener
+    mosquitto_pub -h "$host" -p "$tls_port" --cafile "$work/ca.pem" --insecure \
+        -t "$1" -m "$2" > /dev/null 2>&1
+}
+retained_mtls() {  # TOPIC FILE: read retained over the mTLS listener
+    mosquitto_sub -h "$host" -p "$mtls_port" --cafile "$work/ca.pem" \
+        --cert "$work/client.pem" --key "$work/client.key" --insecure \
+        -t "$1" -C 1 -W 1 -F '%r %p' > "$2" 2> /dev/null || true
 }
 retained() {       # TOPIC FILE: what a new subscriber is sent, "1 PAYLOAD" if retained
     mosquitto_sub -h "$host" -p "$port" -t "$1" -C 1 -W 1 -F '%r %p' > "$2" 2> /dev/null || true
@@ -212,6 +299,11 @@ feed_one() {
     call 19 publish '{"message":"x"}'
     call 20 subscribe "{\"topic\":\"$long_topic\"}"
     call 21 set_led '{}'
+    call 25 configure_tls '{"version":"1.1"}'
+    call 26 configure_tls '{"ca":"not-a-pem"}'
+    call 27 configure_tls '{"key":"-----BEGIN ENCRYPTED PRIVATE KEY-----\nx\n-----END ENCRYPTED PRIVATE KEY-----"}'
+    call 28 configure_tls "{\"cert\":\"$client_cert_json\"}"
+    call 29 configure_tls "{\"key\":\"$client_key_json\"}"
     call 22 get_settings
     call 23 publish '{"topic":"lab/x","message":"y"}'
     call 24 read_temperature
@@ -335,6 +427,54 @@ feed_three() {
 }
 session_three() { feed_three | "$binary"; }
 
+# Session four: TLS verification, version pinning (1.2 and 1.3), insecure mode,
+# mutual TLS, and saving TLS PEM credentials.
+feed_four() {
+    initialize
+    call 2 configure_mqtt "{\"server\":\"$host\",\"port\":$tls_port,\"client_id\":\"$client_id-tls\"}"
+    call 3 configure_tls "{\"enabled\":true,\"verify\":true,\"server_name\":\"broker.example\",\"ca\":\"$other_ca_json\",\"apply\":true}"
+    call 4 status
+    call 5 configure_tls "{\"ca\":\"$ca_json\",\"server_name\":\"wrong.example\",\"apply\":true}"
+    call 6 configure_tls '{"ca":"","verify":false,"server_name":"","apply":true}'
+    call 7 status
+    call 8 configure_tls "{\"verify\":true,\"ca\":\"$ca_json\",\"server_name\":\"broker.example\",\"version\":\"1.2\",\"apply\":true}"
+    call 9 configure_tls '{"version":"1.3","apply":true}'
+    call 10 subscribe '{"topic":"tls/echo"}'
+    sleep 0.5
+    call 11 publish '{"topic":"tls/echo","message":"over tls 1.3"}'
+    outside_tls /led on
+    sleep 0.5
+    call 12 messages
+    call 13 status
+    call 14 configure_mqtt "{\"port\":$mtls_port,\"apply\":true}"
+    call 15 configure_tls "{\"cert\":\"$bad_cert_json\",\"key\":\"$bad_key_json\",\"apply\":true}"
+    call 16 configure_tls "{\"cert\":\"$client_cert_json\",\"key\":\"$client_key_json\",\"version\":\"any\",\"apply\":true}"
+    call 17 status
+    call 18 get_settings
+    call 19 save_settings
+    sleep 0.5
+}
+session_four() { feed_four | "$binary"; }
+
+# Session five: restart loads saved TLS + mTLS PEM files and connects automatically.
+feed_five() {
+    initialize
+    call 2 get_settings
+    sleep 3
+    call 3 status
+    sleep 0.5
+    retained_mtls /online "$work/online-mtls-restarted"
+}
+session_five() { feed_five | "$binary"; }
+
+# Session six: reset removes saved PEM files too.
+feed_six() {
+    initialize
+    call 2 reset_settings
+    call 3 get_settings
+}
+session_six() { feed_six | "$binary"; }
+
 echo "MQTTClient Linux test: broker $host:$port, app $binary"
 cd "$data"
 
@@ -346,7 +486,7 @@ echo "MCP protocol"
 has 1 '"protocolVersion":"2025-06-18"' "initialize answers the revision"
 has 1 '"serverInfo":{"name":"mqttclient"' "and names the server"
 tools=$(reply 2 | grep -o '"inputSchema":{"type":"object"' | wc -l)
-if [ "$tools" -eq 21 ]; then pass "tools/list gives 21 tools, every schema an object"; else fail "tools/list gives 21 tools ($tools)"; fi
+if [ "$tools" -eq 22 ]; then pass "tools/list gives 22 tools, every schema an object"; else fail "tools/list gives 22 tools ($tools)"; fi
 if grep -q -F '"id":null,"error":{"code":-32700,' "$replies"; then pass "malformed JSON is a parse error"; else fail "malformed JSON is a parse error"; fi
 error_code 3 -32602 "an unknown tool is invalid params"
 error_code 4 -32601 "an unknown method is method not found"
@@ -364,6 +504,11 @@ refused 18 "a string for a boolean is refused"
 refused 19 "publish without a topic is refused"
 refused 20 "a 129-byte topic is refused"
 refused 21 "set_led without on is refused"
+refused 25 "TLS version 1.1 is refused"
+refused 26 "a malformed CA PEM is refused"
+refused 27 "an encrypted client private key is refused"
+refused 28 "a client certificate without a key is refused"
+refused 29 "a client key without a certificate is refused"
 before=$(reply 10 | sed 's/"id":[0-9]*,//')
 after=$(reply 22 | sed 's/"id":[0-9]*,//')
 if [ -n "$before" ] && [ "$before" = "$after" ]; then pass "the settings are unchanged"; else fail "the settings are unchanged"; fi
@@ -462,6 +607,59 @@ ok 2 "reset_settings"
 if [ ! -f "$saved" ]; then pass "it removes the saved file"; else fail "it removes the saved file"; fi
 has 3 'source: compiled defaults' "and restores the compiled defaults"
 if [ "$status" -eq 0 ]; then pass "it exits 0"; else fail "it exits 0 ($status)"; fi
+
+echo "TLS, version pinning, mutual TLS, and PEM persistence"
+clear_retained /online
+run session_four "$work/four.txt"
+ok 2 "configure_mqtt points at the TLS listener"
+refused 3 "untrusted CA fails handshake"
+has 3 'TLS error' "and reports TLS error"
+has 4 'last_connect: TLS error' "status records last_connect: TLS error"
+has 4 'tls: on' "status reports tls: on"
+refused 5 "wrong server_name fails hostname check"
+has 5 'TLS error' "wrong server_name reports TLS error"
+has 6 'connected to 127.0.0.1' "verify: false connects without CA"
+has 7 'tls: on (no verify)' "status reports tls: on (no verify)"
+has 8 'connected to 127.0.0.1' "verified TLS 1.2 connects with CA and server_name"
+has 9 'connected to 127.0.0.1' "verified TLS 1.3 connects with CA and server_name"
+ok 10 "subscribe over TLS 1.3"
+ok 11 "publish over TLS 1.3"
+has 12 'tls/echo: over tls 1.3' "round-trips a message over TLS 1.3"
+has 13 'led: on' "receives external TLS client /led command"
+refused 14 "mTLS listener refuses missing client certificate"
+has 14 'TLS error' "missing client certificate reports TLS error"
+refused 15 "mTLS listener refuses untrusted client certificate"
+has 15 'TLS error' "untrusted client certificate reports TLS error"
+has 16 'connected to 127.0.0.1' "valid client certificate and key connect over mutual TLS"
+has 17 'tls: on (mutual)' "status reports tls: on (mutual)"
+has 18 'tls.ca: (set)' "get_settings marks CA as set"
+has 18 'tls.cert: (set)' "get_settings marks client cert as set"
+has 18 'tls.key: (set)' "get_settings marks client key as set without exposing it"
+lacks 18 'PRIVATE KEY' "get_settings never prints private key material"
+ok 19 "save_settings writes TLS settings and PEM files"
+if [ -f "$data/mqtt-ca.pem" ] && [ -f "$data/mqtt-client.pem" ] && [ -f "$data/mqtt-client.key" ]; then
+    pass "saved CA, client certificate, and client key files exist"
+else
+    fail "saved CA, client certificate, and client key files exist"
+fi
+
+run session_five "$work/five.txt"
+has 2 'source: saved' "restart loads saved TLS settings"
+has 2 'tls.enabled: yes' "with TLS enabled"
+has 2 'tls.server_name: broker.example' "with saved server_name"
+has 2 'tls.key: (set)' "and saved client key loaded"
+has 3 'mqtt: connected' "connects automatically over mutual TLS at startup"
+has 3 'tls: on (mutual)' "status reports mutual TLS after restart"
+file_is "$work/online-mtls-restarted" "1 1" "/online 1 is retained on the mTLS listener"
+
+run session_six "$work/six.txt"
+ok 2 "reset_settings removes TLS files"
+if [ ! -f "$saved" ] && [ ! -f "$data/mqtt-ca.pem" ] &&
+   [ ! -f "$data/mqtt-client.pem" ] && [ ! -f "$data/mqtt-client.key" ]; then
+    pass "reset_settings deletes mqttclient.json and all PEM files"
+else
+    fail "reset_settings deletes mqttclient.json and all PEM files"
+fi
 
 clear_retained /online
 clear_retained "/$client_id/online"

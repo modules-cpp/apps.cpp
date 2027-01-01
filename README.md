@@ -42,7 +42,13 @@ the modules.cpp tools they call read from your environment:
 | `WIFI_SSID` | MQTTClient on a Pico: network to join (required there, unused on Linux) | `scripts/mqttclient-settings.sh`, run by `scripts/configure_pico_w_mqttclient.sh` and `scripts/configure_linux_mqttclient.sh` |
 | `WIFI_PASSWORD` | MQTTClient: WPA2 passphrase, 8 to 63 characters; empty for an open network | the same |
 | `MQTT_SERVER` | MQTTClient: broker host name or IPv4 address (required) | the same |
-| `MQTT_PORT` | MQTTClient: broker port, default 1883 | the same |
+| `MQTT_TLS` | MQTTClient: `1` enables TLS, default `0` | the same |
+| `MQTT_PORT` | MQTTClient: broker port, default 1883 (8883 when `MQTT_TLS=1`) | the same |
+| `MQTT_CA_FILE` | MQTTClient: CA certificate PEM file (up to 4 KB) | the same |
+| `MQTT_CLIENT_CERT`, `MQTT_CLIENT_KEY` | MQTTClient: client certificate and unencrypted key PEM files for mutual TLS | the same |
+| `MQTT_TLS_SERVER_NAME` | MQTTClient: SNI and certificate hostname check override | the same |
+| `MQTT_TLS_VERSION` | MQTTClient: `any` (default), `1.2`, or `1.3` | the same |
+| `MQTT_TLS_INSECURE` | MQTTClient: `1` skips certificate verification (testing only), default `0` | the same |
 | `MQTT_USERNAME`, `MQTT_PASSWORD` | MQTTClient: broker credentials, default none | the same |
 | `MQTT_DEVICE_NAME` | MQTTClient: client ID, unique per broker, default `pico` | the same |
 | `MQTT_UNIQUE_TOPIC` | MQTTClient: `1` prefixes topics with the device name, default `0` | the same |
@@ -150,11 +156,12 @@ GPIOCommander shows and configures the chip's GPIOs, with an ADC
 oscilloscope and a four-lane logic analyzer; see `GPIOCommander/README.md`
 for the pins it reserves on each board.
 MQTTClient is the Pico SDK Wi-Fi MQTT example on `mm.mqtt`, for the Pico W
-and Pico 2 W and for Linux (over libmosquitto), with an MCP server on its
-console that changes, saves, and applies its Wi-Fi and MQTT settings.
-Configure it with `./scripts/configure_pico_w_mqttclient.sh` or
+and Pico 2 W and for Linux (over libmosquitto and OpenSSL), supporting plain
+TCP and TLS 1.2 / 1.3 (including mutual TLS) with an MCP server on its console
+that changes, saves, and applies its Wi-Fi, MQTT, and TLS settings. Configure
+it with `./scripts/configure_pico_w_mqttclient.sh` or
 `./scripts/configure_linux_mqttclient.sh`; the Linux tree build needs
-libmosquitto-dev. See `MQTTClient/README.md`.
+`libmosquitto-dev` and `libssl-dev`. See `MQTTClient/README.md`.
 
 ## Capture screens on Linux
 

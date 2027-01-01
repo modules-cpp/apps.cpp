@@ -41,6 +41,10 @@ constexpr unsigned int connect_timeout_ms = 15'000;
 
 constexpr std::string_view settings_mount = "/cfg";
 constexpr std::string_view settings_path = "/cfg/mqttclient.json";
+constexpr std::string_view ca_pem_path = "/cfg/mqtt-ca.pem";
+constexpr std::string_view client_cert_path = "/cfg/mqtt-client.pem";
+constexpr std::string_view client_key_path = "/cfg/mqtt-client.key";
+constexpr std::size_t max_pem_length = 4096;
 
 // ---------------------------------------------------------------------------
 // Text.
@@ -57,6 +61,31 @@ struct Field {
         length = text.size();
         return true;
     }
+};
+
+// A fixed buffer for an optional PEM certificate chain or private key.
+struct Pem {
+    std::array<char, max_pem_length> data{};
+    std::size_t length = 0;
+
+    [[nodiscard]] std::string_view view() const { return {data.data(), length}; }
+    [[nodiscard]] std::span<const std::byte> bytes() const {
+        return std::as_bytes(std::span<const char>{data.data(), length});
+    }
+    bool set(std::string_view text) {
+        const bool needs_newline = !text.empty() && text.back() != '\n';
+        if (text.size() + (needs_newline ? 1u : 0u) > data.size()) return false;
+        std::copy(text.begin(), text.end(), data.begin());
+        length = text.size();
+        if (needs_newline) data[length++] = '\n';
+        return true;
+    }
+};
+
+struct TlsPems {
+    Pem ca;
+    Pem cert;
+    Pem key;
 };
 
 // An output buffer that drops what does not fit.
@@ -119,9 +148,59 @@ std::string_view status_name(mm::mqtt::Status status) {
         case mm::mqtt::Status::Timeout: return "timeout";
         case mm::mqtt::Status::Refused: return "refused";
         case mm::mqtt::Status::NetworkError: return "network error";
+        case mm::mqtt::Status::TlsError: return "TLS error";
         case mm::mqtt::Status::TransportError: return "transport error";
     }
     return "unknown";
+}
+
+std::string_view tls_version_name(mm::mqtt::TlsVersion version) {
+    switch (version) {
+        case mm::mqtt::TlsVersion::Any: return "any";
+        case mm::mqtt::TlsVersion::Tls1_2: return "1.2";
+        case mm::mqtt::TlsVersion::Tls1_3: return "1.3";
+    }
+    return "any";
+}
+
+bool parse_tls_version(std::string_view text, mm::mqtt::TlsVersion& out) {
+    if (equals_ignoring_case(text, "any")) {
+        out = mm::mqtt::TlsVersion::Any;
+        return true;
+    }
+    if (text == "1.2") {
+        out = mm::mqtt::TlsVersion::Tls1_2;
+        return true;
+    }
+    if (text == "1.3") {
+        out = mm::mqtt::TlsVersion::Tls1_3;
+        return true;
+    }
+    return false;
+}
+
+bool has_control_char(std::string_view text) {
+    for (const char ch : text) {
+        const auto byte = static_cast<unsigned char>(ch);
+        if (byte < 0x20 || byte == 0x7f) return true;
+    }
+    return false;
+}
+
+bool valid_certificate_pem(std::string_view text) {
+    if (text.empty()) return true;
+    if (text.find('\0') != std::string_view::npos) return false;
+    return text.find("-----BEGIN CERTIFICATE-----") != std::string_view::npos &&
+           text.find("-----END CERTIFICATE-----") != std::string_view::npos;
+}
+
+bool valid_private_key_pem(std::string_view text) {
+    if (text.empty()) return true;
+    if (text.find('\0') != std::string_view::npos) return false;
+    if (text.find("ENCRYPTED") != std::string_view::npos) return false;
+    return text.find("-----BEGIN ") != std::string_view::npos &&
+           text.find("PRIVATE KEY-----") != std::string_view::npos &&
+           text.find("-----END ") != std::string_view::npos;
 }
 
 std::string_view network_state_name(mm::mqtt::NetworkState state) {
@@ -152,6 +231,10 @@ struct Config {
     unsigned int port = 1883;
     unsigned int keep_alive_s = 60;
     bool unique_topic = false;
+    bool tls = false;
+    bool tls_verify = true;
+    mm::mqtt::TlsVersion tls_version = mm::mqtt::TlsVersion::Any;
+    Field tls_server_name;
     int led_gpio = -1;
     bool led_active_high = true;
     unsigned int temperature_period_s = 10;
@@ -162,12 +245,15 @@ struct Config {
 };
 
 Config config;
+TlsPems pems;
+TlsPems staged_pems;
 bool settings_saved = false;     // a saved file was loaded or written
 bool settings_changed = false;   // changed since then
 bool storage_mounted = false;
 
-void load_defaults(Config& c) {
+void load_defaults(Config& c, TlsPems& p) {
     c = Config{};
+    p = TlsPems{};
     (void)c.ssid.set(defaults::wifi_ssid);
     (void)c.wifi_password.set(defaults::wifi_password);
     (void)c.server.set(defaults::broker);
@@ -176,6 +262,13 @@ void load_defaults(Config& c) {
     (void)c.client_id.set(defaults::device_name);
     c.port = defaults::port;
     c.unique_topic = defaults::unique_topic;
+    c.tls = defaults::tls;
+    c.tls_verify = defaults::tls_verify;
+    (void)parse_tls_version(defaults::tls_version, c.tls_version);
+    (void)c.tls_server_name.set(defaults::tls_server_name);
+    (void)p.ca.set(defaults::ca_pem);
+    (void)p.cert.set(defaults::client_cert_pem);
+    (void)p.key.set(defaults::client_key_pem);
     c.led_gpio = defaults::led_gpio;
     c.temperature_units = defaults::temperature_units;
 }
@@ -272,8 +365,68 @@ std::string_view apply_mqtt(const Arguments& a, Config& c) {
     if (auto e = read_flag(a, "unique_topic", c.unique_topic, "unique_topic must be a boolean");
         !e.empty())
         return e;
+    if (auto e = read_flag(a, "tls", c.tls, "tls must be a boolean"); !e.empty()) return e;
     if (c.password.length != 0 && c.username.length == 0)
         return "an MQTT password needs a username";
+    return {};
+}
+
+std::string_view read_pem_argument(const Arguments& a, std::string_view key, Pem& out,
+                                   bool (*check)(std::string_view), std::string_view error) {
+    static Pem scratch;
+    std::size_t length = 0;
+    const auto status = a.string(key, scratch.data, length);
+    if (status == Status::NotFound) return {};
+    if (status != Status::Ok) return error;
+    const std::string_view text{scratch.data.data(), length};
+    if (!check(text) || !out.set(text)) return error;
+    return {};
+}
+
+std::string_view apply_tls_options(const Arguments& a, Config& c) {
+    if (auto e = read_flag(a, "enabled", c.tls, "enabled must be a boolean"); !e.empty())
+        return e;
+    if (auto e = read_flag(a, "verify", c.tls_verify, "verify must be a boolean"); !e.empty())
+        return e;
+    if (a.has("version")) {
+        Field version_text;
+        if (auto e = read_field(a, "version", version_text, 1, 8,
+                                "version must be any, 1.2, or 1.3");
+            !e.empty())
+            return e;
+        if (!parse_tls_version(version_text.view(), c.tls_version))
+            return "version must be any, 1.2, or 1.3";
+    }
+    if (a.has("server_name")) {
+        Field host;
+        if (auto e = read_field(a, "server_name", host, 0, 128,
+                                "server_name must be at most 128 bytes");
+            !e.empty())
+            return e;
+        if (has_control_char(host.view()))
+            return "server_name must not contain control characters";
+        c.tls_server_name = host;
+    }
+    return {};
+}
+
+std::string_view apply_tls_pems(const Arguments& a, TlsPems& p) {
+    if (auto e = read_pem_argument(a, "ca", p.ca, &valid_certificate_pem,
+                                   "ca must be empty or a PEM certificate of at most 4096 bytes");
+        !e.empty())
+        return e;
+    if (auto e =
+            read_pem_argument(a, "cert", p.cert, &valid_certificate_pem,
+                              "cert must be empty or a PEM certificate of at most 4096 bytes");
+        !e.empty())
+        return e;
+    if (auto e = read_pem_argument(
+            a, "key", p.key, &valid_private_key_pem,
+            "key must be empty or an unencrypted PEM private key of at most 4096 bytes");
+        !e.empty())
+        return e;
+    if ((p.cert.length == 0) != (p.key.length == 0))
+        return "client cert and key must be set or cleared together";
     return {};
 }
 
@@ -339,11 +492,74 @@ void log(std::string_view text) {
 
 // ---------------------------------------------------------------------------
 // Persistence: one JSON document in the board's flash file system, in the
-// same shape the configure tools take, so the same apply_* read it.
+// same shape the configure tools take, so the same apply_* read it. PEM
+// credentials live in their own files beside it so the JSON stays small.
 
-std::array<char, 1536> file_buffer{};
+std::array<char, 2048> file_buffer{};
 
-std::string_view load_saved(Config& c) {
+bool write_file_bytes(std::string_view path, std::span<const std::byte> bytes) {
+    mm::fs::File file;
+    if (mm::fs::open(path, mm::fs::Access::Write, mm::fs::Disposition::CreateOrTruncate, file) !=
+        mm::fs::Status::Ok)
+        return false;
+    std::size_t offset = 0;
+    while (offset < bytes.size()) {
+        std::size_t written = 0;
+        if (file.write(bytes.subspan(offset), written) != mm::fs::Status::Ok || written == 0)
+            return false;
+        offset += written;
+    }
+    return file.sync() == mm::fs::Status::Ok && file.close() == mm::fs::Status::Ok;
+}
+
+bool remove_file_if_present(std::string_view path) {
+    const auto status = mm::fs::remove(path);
+    return status == mm::fs::Status::Ok || status == mm::fs::Status::NotFound;
+}
+
+bool read_pem_file(std::string_view path, Pem& out) {
+    mm::fs::File file;
+    if (mm::fs::open(path, mm::fs::Access::Read, mm::fs::Disposition::OpenExisting, file) !=
+        mm::fs::Status::Ok)
+        return false;
+    std::size_t total = 0;
+    while (total < out.data.size()) {
+        std::size_t count = 0;
+        if (file.read(std::as_writable_bytes(
+                          std::span<char>{out.data.data() + total, out.data.size() - total}),
+                      count) != mm::fs::Status::Ok)
+            return false;
+        if (count == 0) break;
+        total += count;
+    }
+    std::array<std::byte, 1> extra{};
+    std::size_t extra_count_read = 0;
+    if (file.read(extra, extra_count_read) != mm::fs::Status::Ok || extra_count_read != 0)
+        return false;
+    (void)file.close();
+    if (total == 0) return false;
+    out.length = total;
+    if (out.data[out.length - 1] != '\n') {
+        if (out.length == out.data.size()) return false;
+        out.data[out.length++] = '\n';
+    }
+    return true;
+}
+
+bool load_saved_pem_slot(const Arguments& tls_section, std::string_view key,
+                         std::string_view path, Pem& slot, bool (*check)(std::string_view)) {
+    bool present = false;
+    const auto status = tls_section.boolean(key, present);
+    if (status == Status::NotFound) return true;
+    if (status != Status::Ok) return false;
+    if (!present) {
+        slot.length = 0;
+        return true;
+    }
+    return read_pem_file(path, slot) && check(slot.view());
+}
+
+std::string_view load_saved(Config& c, TlsPems& p) {
     mm::fs::File file;
     const auto opened =
         mm::fs::open(settings_path, mm::fs::Access::Read, mm::fs::Disposition::OpenExisting, file);
@@ -363,11 +579,22 @@ std::string_view load_saved(Config& c) {
     const Arguments saved{std::string_view{file_buffer.data(), total}};
     static Config candidate;
     candidate = c;
+    staged_pems = p;
     Arguments part;
     if (saved.object("wifi", part) == Status::Ok && !apply_wifi(part, candidate).empty())
         return "invalid wifi section";
     if (saved.object("mqtt", part) == Status::Ok && !apply_mqtt(part, candidate).empty())
         return "invalid mqtt section";
+    if (saved.object("tls", part) == Status::Ok) {
+        if (!apply_tls_options(part, candidate).empty()) return "invalid tls section";
+        if (!load_saved_pem_slot(part, "ca", ca_pem_path, staged_pems.ca, &valid_certificate_pem) ||
+            !load_saved_pem_slot(part, "cert", client_cert_path, staged_pems.cert,
+                                 &valid_certificate_pem) ||
+            !load_saved_pem_slot(part, "key", client_key_path, staged_pems.key,
+                                 &valid_private_key_pem) ||
+            (staged_pems.cert.length == 0) != (staged_pems.key.length == 0))
+            return "invalid saved TLS credentials";
+    }
     if (saved.object("led", part) == Status::Ok && !apply_led(part, candidate).empty())
         return "invalid led section";
     if (saved.object("temperature", part) == Status::Ok &&
@@ -378,11 +605,21 @@ std::string_view load_saved(Config& c) {
     if (!read_flag(saved, "auto_connect", candidate.auto_connect, "invalid").empty())
         return "invalid auto_connect";
     c = candidate;
+    p = staged_pems;
     return {};
 }
 
-std::string_view save(const Config& c) {
+bool save_pem_slot(std::string_view path, const Pem& slot) {
+    if (slot.length == 0) return remove_file_if_present(path);
+    return write_file_bytes(path, slot.bytes());
+}
+
+std::string_view save(const Config& c, const TlsPems& p) {
     if (!storage_mounted) return "no local file system to save to";
+    if (!save_pem_slot(ca_pem_path, p.ca) || !save_pem_slot(client_cert_path, p.cert) ||
+        !save_pem_slot(client_key_path, p.key))
+        return "cannot write the TLS credential files";
+
     Text out{file_buffer};
     out.add("{\"wifi\":{\"ssid\":");
     out.add_json(c.ssid.view());
@@ -402,6 +639,20 @@ std::string_view save(const Config& c) {
     out.add(c.unique_topic ? "true" : "false");
     out.add(",\"keep_alive_s\":");
     out.add_number(c.keep_alive_s);
+    out.add("},\"tls\":{\"enabled\":");
+    out.add(c.tls ? "true" : "false");
+    out.add(",\"verify\":");
+    out.add(c.tls_verify ? "true" : "false");
+    out.add(",\"version\":");
+    out.add_json(tls_version_name(c.tls_version));
+    out.add(",\"server_name\":");
+    out.add_json(c.tls_server_name.view());
+    out.add(",\"ca\":");
+    out.add(p.ca.length != 0 ? "true" : "false");
+    out.add(",\"cert\":");
+    out.add(p.cert.length != 0 ? "true" : "false");
+    out.add(",\"key\":");
+    out.add(p.key.length != 0 ? "true" : "false");
     out.add("},\"led\":{\"gpio\":");
     out.add_number(c.led_gpio);
     out.add(",\"active_high\":");
@@ -419,20 +670,9 @@ std::string_view save(const Config& c) {
     out.add("}\n");
     if (out.length == file_buffer.size()) return "settings do not fit the file buffer";
 
-    mm::fs::File file;
-    if (mm::fs::open(settings_path, mm::fs::Access::Write,
-                     mm::fs::Disposition::CreateOrTruncate, file) != mm::fs::Status::Ok)
-        return "cannot open the settings file";
-    const auto bytes = std::as_bytes(std::span<const char>{file_buffer.data(), out.length});
-    std::size_t offset = 0;
-    while (offset < bytes.size()) {
-        std::size_t written = 0;
-        if (file.write(bytes.subspan(offset), written) != mm::fs::Status::Ok || written == 0)
-            return "cannot write the settings file";
-        offset += written;
-    }
-    if (file.sync() != mm::fs::Status::Ok || file.close() != mm::fs::Status::Ok)
-        return "cannot finish the settings file";
+    if (!write_file_bytes(settings_path,
+                          std::as_bytes(std::span<const char>{file_buffer.data(), out.length})))
+        return "cannot write the settings file";
     return {};
 }
 
@@ -674,9 +914,17 @@ mm::mqtt::Status connect() {
                                                                    offline.size()}),
                     .qos = Qos::AtLeastOnce,
                     .retain = true};
+    options.tls = {.enabled = config.tls,
+                   .ca_pem = pems.ca.bytes(),
+                   .client_cert_pem = pems.cert.bytes(),
+                   .client_key_pem = pems.key.bytes(),
+                   .server_name = config.tls_server_name.view(),
+                   .verify = config.tls_verify,
+                   .version = config.tls_version};
 
     log("Connecting to ");
     log(config.server.view());
+    if (config.tls) log(" (TLS)");
     if (config.ssid.length != 0) {
         log(" via ");
         log(config.ssid.view());
@@ -788,7 +1036,7 @@ void sample_temperature(unsigned long now) {
 // MCP tools. Each reply is built in one buffer, which the server writes
 // before the next call.
 
-std::array<char, 2560> reply_buffer{};
+std::array<char, 3072> reply_buffer{};
 Text reply{reply_buffer};
 
 mm::mcp::ToolResult done(bool is_error = false) { return {reply.view(), is_error}; }
@@ -820,6 +1068,7 @@ void add_line_number(std::string_view key, long value) {
 }
 
 std::string_view secret(const Field& field) { return field.length == 0 ? "(empty)" : "(set)"; }
+std::string_view secret_pem(const Pem& pem) { return pem.length == 0 ? "(empty)" : "(set)"; }
 std::string_view yes_no(bool value) { return value ? "yes" : "no"; }
 
 std::string_view settings_source() {
@@ -881,6 +1130,10 @@ mm::mcp::ToolResult status_tool(const Arguments&, void*) {
     if (client().network(network) == mm::mqtt::Status::Ok)
         add_line("wifi", network_state_name(network.state));
     add_line("server", config.server.view());
+    add_line("tls", !config.tls ? "off"
+                    : pems.cert.length != 0
+                        ? (config.tls_verify ? "on (mutual)" : "on (mutual, no verify)")
+                        : (config.tls_verify ? "on" : "on (no verify)"));
     add_line("client_id", config.client_id.view());
     add_line("led", led.on ? (led.available ? "on" : "on (state only)")
                            : (led.available ? "off" : "off (state only)"));
@@ -908,6 +1161,15 @@ mm::mcp::ToolResult get_settings_tool(const Arguments&, void*) {
     add_line("mqtt.unique_topic", yes_no(config.unique_topic));
     add_line_number("mqtt.keep_alive_s", static_cast<long>(config.keep_alive_s));
     add_line("mqtt.auto_connect", yes_no(config.auto_connect));
+    add_line("tls.enabled", yes_no(config.tls));
+    add_line("tls.verify", yes_no(config.tls_verify));
+    add_line("tls.version", tls_version_name(config.tls_version));
+    add_line("tls.server_name",
+             config.tls_server_name.length == 0 ? std::string_view{"(broker)"}
+                                                : config.tls_server_name.view());
+    add_line("tls.ca", secret_pem(pems.ca));
+    add_line("tls.cert", secret_pem(pems.cert));
+    add_line("tls.key", secret_pem(pems.key));
     reply.add("led.gpio: ");
     if (config.led_gpio >= 0) reply.add_number(config.led_gpio);
     else reply.add(led.board_led ? "-1 (board LED)" : "-1 (none)");
@@ -942,6 +1204,17 @@ mm::mcp::ToolResult configure_mqtt_tool(const Arguments& arguments, void*) {
     if (const auto e = apply_mqtt(arguments, candidate); !e.empty()) return fail(e);
     config = candidate;
     return configured("MQTT", arguments);
+}
+
+mm::mcp::ToolResult configure_tls_tool(const Arguments& arguments, void*) {
+    static Config candidate;
+    candidate = config;
+    staged_pems = pems;
+    if (const auto e = apply_tls_options(arguments, candidate); !e.empty()) return fail(e);
+    if (const auto e = apply_tls_pems(arguments, staged_pems); !e.empty()) return fail(e);
+    config = candidate;
+    pems = staged_pems;
+    return configured("TLS", arguments);
 }
 
 mm::mcp::ToolResult configure_led_tool(const Arguments& arguments, void*) {
@@ -996,7 +1269,7 @@ mm::mcp::ToolResult configure_log_tool(const Arguments& arguments, void*) {
 }
 
 mm::mcp::ToolResult save_settings_tool(const Arguments&, void*) {
-    if (const auto e = save(config); !e.empty()) return fail(e);
+    if (const auto e = save(config, pems); !e.empty()) return fail(e);
     settings_saved = true;
     settings_changed = false;
     reply.clear();
@@ -1006,11 +1279,11 @@ mm::mcp::ToolResult save_settings_tool(const Arguments&, void*) {
 
 mm::mcp::ToolResult reset_settings_tool(const Arguments&, void*) {
     if (storage_mounted) {
-        const auto removed = mm::fs::remove(settings_path);
-        if (removed != mm::fs::Status::Ok && removed != mm::fs::Status::NotFound)
+        if (!remove_file_if_present(settings_path) || !remove_file_if_present(ca_pem_path) ||
+            !remove_file_if_present(client_cert_path) || !remove_file_if_present(client_key_path))
             return fail("cannot remove the saved settings");
     }
-    load_defaults(config);
+    load_defaults(config, pems);
     settings_saved = false;
     settings_changed = false;
     led_initialize();
@@ -1211,9 +1484,9 @@ constexpr std::string_view topic_argument =
     R"({"type":"object","properties":{"topic":)"
     R"({"type":"string","minLength":1,"maxLength":128}},"required":["topic"]})";
 
-constexpr std::size_t tool_count = 21;
+constexpr std::size_t tool_count = 22;
 std::array<mm::mcp::Tool, tool_count> tools{};
-std::array<char, 1024> line{};
+std::array<char, 14336> line{};
 
 const std::array<mm::mcp::Tool, tool_count> tool_table = {{
     {.name = "status",
@@ -1249,8 +1522,23 @@ const std::array<mm::mcp::Tool, tool_count> tool_table = {{
                      R"("unique_topic":{"type":"boolean","description":)"
                      R"("prefix topics with the client ID"},)"
                      R"("keep_alive_s":{"type":"integer","minimum":0,"maximum":65535},)"
+                     R"("tls":{"type":"boolean","description":"connect over TLS"},)"
                      R"("apply":{"type":"boolean","description":"reconnect now"}}})",
      .handler = &configure_mqtt_tool},
+    {.name = "configure_tls",
+     .description = "Change TLS settings and PEM credentials (empty string clears a PEM); "
+                    "omitted fields stay. Takes effect at the next connect, or now with apply.",
+     .input_schema = R"({"type":"object","properties":{)"
+                     R"("enabled":{"type":"boolean"},)"
+                     R"("verify":{"type":"boolean","description":"false disables peer check"},)"
+                     R"("version":{"type":"string","enum":["any","1.2","1.3"]},)"
+                     R"("server_name":{"type":"string","maxLength":128,"description":)"
+                     R"("SNI and certificate host override; empty uses mqtt.server"},)"
+                     R"("ca":{"type":"string","maxLength":4096},)"
+                     R"("cert":{"type":"string","maxLength":4096},)"
+                     R"("key":{"type":"string","maxLength":4096},)"
+                     R"("apply":{"type":"boolean","description":"reconnect now"}}})",
+     .handler = &configure_tls_tool},
     {.name = "configure_led",
      .description = "Choose the LED's GPIO (-1: the board's own GPIO LED, or none) and "
                     "its polarity. Takes effect now.",
@@ -1273,9 +1561,9 @@ const std::array<mm::mcp::Tool, tool_count> tool_table = {{
                      R"("messages":{"type":"boolean"}}})",
      .handler = &configure_log_tool},
     {.name = "save_settings",
-     .description = "Store the current settings (in flash on a Pico, in a file on "
-                    "Linux); they load at the next start. Passwords are stored in "
-                    "plain text.",
+     .description = "Store the current settings and TLS credentials (in flash on a Pico, in "
+                    "files on Linux); they load at the next start. Passwords and private keys "
+                    "are stored in plain text.",
      .input_schema = no_arguments,
      .handler = &save_settings_tool},
     {.name = "reset_settings",
@@ -1351,17 +1639,17 @@ int main() {
     const bool serving = console.initialize() == mm::stdio::Status::Ok;
     static mm::mcp::Server server{tools, line, console};
     server.set_identity({.name = "mqttclient",
-                         .version = "0.2.0",
+                         .version = "0.3.0",
                          .instructions = "An MQTT client. Start with status and "
                                          "get_settings. configure_* changes settings, "
                                          "connect applies them, save_settings keeps them."});
     for (const auto& tool : tool_table)
         if (server.add_tool(tool) != Status::Ok) log("MCP: a tool did not register\n");
 
-    load_defaults(config);
+    load_defaults(config, pems);
     storage_mounted = mm::fs::local::mount(settings_mount) == mm::fs::Status::Ok;
     if (storage_mounted) {
-        const auto loaded = load_saved(config);
+        const auto loaded = load_saved(config, pems);
         if (loaded.empty()) {
             settings_saved = true;
             log("Saved settings loaded\n");

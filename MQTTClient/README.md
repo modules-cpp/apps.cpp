@@ -2,9 +2,10 @@
 
 MQTTClient is the Pico SDK `pico_w/wifi/mqtt` example rebuilt on modules.cpp's
 `mm.mqtt`. It runs on the Wi-Fi Picos, Pico W (`pico-w`) and Pico 2 W
-(`pico2-w-arm`, `pico2-w-riscv`), and on Linux, over libmosquitto (see
-[Linux](#linux)). It needs a modules.cpp installation that has `mm.mqtt`, so
-set `MM_MODULES` to the modules.cpp tree, not v1.3.x.
+(`pico2-w-arm`, `pico2-w-riscv`), and on Linux, over libmosquitto and OpenSSL
+(see [Linux](#linux)). It supports plain TCP and TLS 1.2 / 1.3 (including
+mutual TLS and SNI/hostname override), and needs a modules.cpp installation
+that has `mm.mqtt`, so set `MM_MODULES` to the modules.cpp tree, not v1.3.x.
 
 ## Topics
 
@@ -47,7 +48,7 @@ host, such as an AI assistant, can then inspect and drive the client:
 
 | Tool               | Arguments                                      | Does |
 |--------------------|------------------------------------------------|------|
-| `status`           | none                                           | connection and Wi-Fi state, server, client ID, LED, last temperature, uptime, message counts, where the settings came from |
+| `status`           | none                                           | connection, TLS, and Wi-Fi state, server, client ID, LED, last temperature, uptime, message counts, where the settings came from |
 | `connect`          | none                                           | connects, or reconnects, with the current settings, joining Wi-Fi as needed; reconnecting resumes |
 | `disconnect`       | none                                           | publishes `0` on `/online`, disconnects, stops reconnecting; Wi-Fi stays joined |
 | `wifi_status`      | none                                           | Wi-Fi state, network joined, IP address, RSSI |
@@ -65,14 +66,15 @@ host, such as an AI assistant, can then inspect and drive the client:
 
 | Tool                    | Arguments (all optional)                                                        | Takes effect |
 |-------------------------|---------------------------------------------------------------------------------|--------------|
-| `get_settings`          | none                                                                            | lists every setting; passwords show only as set or empty |
+| `get_settings`          | none                                                                            | lists every setting; passwords and PEM credentials show only as set or empty |
 | `configure_wifi`        | `ssid`, `password`, `apply`                                                     | at the next connect, or now with `apply: true` |
-| `configure_mqtt`        | `server`, `port`, `username`, `password`, `client_id`, `unique_topic`, `keep_alive_s`, `apply` | at the next connect, or now with `apply: true` |
+| `configure_mqtt`        | `server`, `port`, `username`, `password`, `client_id`, `unique_topic`, `keep_alive_s`, `tls`, `apply` | at the next connect, or now with `apply: true` |
+| `configure_tls`         | `enabled`, `verify`, `version` (`any`, `1.2`, `1.3`), `server_name`, `ca`, `cert`, `key`, `apply` | at the next connect, or now with `apply: true` (empty string clears a PEM) |
 | `configure_led`         | `gpio` (-1: the board's GPIO LED, or none), `active_high`                       | now |
 | `configure_temperature` | `period_s` (1 to 3600), `units` (`C` or `F`)                                     | now |
 | `configure_log`         | `temperature`, `messages`: whether to log readings and received messages        | now |
-| `save_settings`         | none                                                                            | stores the settings in flash; they load at the next start |
-| `reset_settings`        | none                                                                            | removes the saved settings, back to the compiled defaults |
+| `save_settings`         | none                                                                            | stores the settings and PEM files in flash; they load at the next start |
+| `reset_settings`        | none                                                                            | removes the saved settings and PEM files, back to the compiled defaults |
 
 Settings start from the compiled ones (`settings.hpp`). Saved settings, if
 any, replace them at start. Changes made with the configure tools last
@@ -91,14 +93,21 @@ Changing the network with `connect` or `apply` leaves the current one and
 joins the new one. If that fails, `status`, `wifi_status`, and `log` say
 why: network not found, passphrase refused, broker refused.
 
-Saved settings are a JSON file, `/cfg/mqttclient.json`. On a Pico it lives in
-the board's flash file system (the top 256 KB of flash, which reflashing the
-app keeps); on Linux it is `mqttclient.json` in the directory the app runs
-in.
-**Passwords are stored there in plain text**, so anyone who can read the
-board's flash can recover them. `reset_settings` removes the file. Flash
-writes pause interrupts briefly, so the radio waits a few milliseconds
-during `save_settings`.
+Saved settings are `/cfg/mqttclient.json` plus optional `/cfg/mqtt-ca.pem`,
+`/cfg/mqtt-client.pem`, and `/cfg/mqtt-client.key` (up to 4 KB each). On a Pico
+they live in the board's flash file system (the top 256 KB of flash, which
+reflashing the app keeps); on Linux they live in the directory the app runs in.
+**Passwords and client private keys are stored there in plain text**, so anyone
+who can read the board's flash can recover them. `reset_settings` removes all
+four files. Flash writes pause interrupts briefly, so the radio waits a few
+milliseconds during `save_settings`.
+
+On a Pico, there is no OS certificate store (so verified TLS requires a CA PEM)
+and certificate validity dates are not checked at boot because the board has no
+wall-clock source unless SNTP or an external RTC is added. By default, RP2040
+`pico-w` builds compile TLS 1.2 and RP2350 `pico2-w-*` builds compile TLS 1.2
+and TLS 1.3; set `MM_PICO_MQTT_TLS_LEVEL` (`none`, `1.2`, or `1.3`) when
+building to override a board's compiled TLS level.
 
 The console carries only the protocol, so the client writes nothing else
 there. Its log is kept in RAM (the most recent 2 KB) and read with `log`.
@@ -159,31 +168,39 @@ cd MQTTClient
 ../scripts/flash.sh
 ```
 
-| Variable            | Default | Meaning                                       |
-|---------------------|---------|-----------------------------------------------|
-| `WIFI_SSID`         | —       | network to join (required, up to 32 bytes)    |
-| `WIFI_PASSWORD`     | empty   | WPA2 passphrase, 8–63 characters; empty means an open network |
-| `MQTT_SERVER`       | —       | broker host name or IPv4 address (required)   |
-| `MQTT_PORT`         | 1883    | broker port; TLS is not supported             |
-| `MQTT_USERNAME`     | empty   | broker user name                              |
-| `MQTT_PASSWORD`     | empty   | broker password (needs a user name)           |
-| `MQTT_DEVICE_NAME`  | `pico`  | MQTT client ID, unique per broker             |
-| `MQTT_UNIQUE_TOPIC` | 0       | 1 prefixes topics with the device name        |
-| `MQTT_LED_GPIO`     | none    | GPIO for `/led` when the board has no GPIO LED |
-| `TEMPERATURE_UNITS` | C       | C or F                                        |
+| Variable               | Default               | Meaning                                       |
+|------------------------|-----------------------|-----------------------------------------------|
+| `WIFI_SSID`            | —                     | network to join (required on Pico, up to 32 bytes) |
+| `WIFI_PASSWORD`        | empty                 | WPA2 passphrase, 8–63 characters; empty means an open network |
+| `MQTT_SERVER`          | —                     | broker host name or IPv4 address (required)   |
+| `MQTT_TLS`             | 0                     | 1 connects over TLS                           |
+| `MQTT_PORT`            | 1883 (8883 with TLS)  | broker port                                   |
+| `MQTT_CA_FILE`         | empty                 | CA certificate PEM file (up to 4 KB; empty uses OS store on Linux, refused on Pico unless `MQTT_TLS_INSECURE=1`) |
+| `MQTT_CLIENT_CERT`     | empty                 | client certificate PEM file for mutual TLS (set with `MQTT_CLIENT_KEY`) |
+| `MQTT_CLIENT_KEY`      | empty                 | unencrypted client private key PEM file for mutual TLS |
+| `MQTT_TLS_SERVER_NAME` | empty                 | SNI and certificate hostname check override (defaults to `MQTT_SERVER`) |
+| `MQTT_TLS_VERSION`     | `any`                 | `any` (negotiate highest, 1.2+), `1.2`, or `1.3` |
+| `MQTT_TLS_INSECURE`    | 0                     | 1 skips certificate verification (testing only) |
+| `MQTT_USERNAME`        | empty                 | broker user name                              |
+| `MQTT_PASSWORD`        | empty                 | broker password (needs a user name)           |
+| `MQTT_DEVICE_NAME`     | `pico`                | MQTT client ID, unique per broker             |
+| `MQTT_UNIQUE_TOPIC`    | 0                     | 1 prefixes topics with the device name        |
+| `MQTT_LED_GPIO`        | none                  | GPIO for `/led` when the board has no GPIO LED |
+| `TEMPERATURE_UNITS`    | C                     | C or F                                        |
 
-`settings.hpp` holds the Wi-Fi passphrase and the broker password. Git ignores
-it and the script writes it readable by your user only. Rerun the configure
-script to change any setting.
+`settings.hpp` holds the Wi-Fi passphrase, the broker password, and any client
+private key. Git ignores it and the script writes it readable by your user
+only. Rerun the configure script to change any setting.
 
 ## Linux
 
 On Linux, MQTTClient uses modules.cpp's `platform.linux.mqtt`, which links the
-system's libmosquitto. Its console is standard input and output, so an MCP
-client starts it directly, with no serial bridge. Install the library first:
+system's libmosquitto and OpenSSL. Its console is standard input and output, so
+an MCP client starts it directly, with no serial bridge. Install the libraries
+first:
 
 ```sh
-sudo apt install libmosquitto-dev              # and mosquitto, for a local broker
+sudo apt install libmosquitto-dev libssl-dev   # and mosquitto, for a local broker
 ```
 
 Configure, build, and run from the repository root:
@@ -224,18 +241,20 @@ What differs from a Pico:
 - **Standard output** carries only MCP replies. The log stays in RAM, as on a
   Pico; read it with the `log` tool.
 
-A whole-tree Linux build compiles MQTTClient too, so it needs libmosquitto
-installed.
+A whole-tree Linux build compiles MQTTClient too, so it needs `libmosquitto-dev`
+and `libssl-dev` installed.
 
 ### Testing it
 
 `scripts/test-mqttclient-linux.sh` drives the Linux build through its MCP
-server and checks 84 things: the protocol, every tool, every settings
-refusal, the subscribed topics, unique topics, disconnect and `/exit`,
-saving, restart, reset, and the will when the app is killed. It starts its
-own broker on a free local port and runs the app in a temporary directory,
-so neither your broker nor `MQTTClient/data/` is touched. It needs
-mosquitto and mosquitto-clients and takes about half a minute:
+server and checks the protocol, every tool, every settings and TLS refusal,
+the subscribed topics, unique topics, disconnect and `/exit`, TLS 1.2 and 1.3
+verification, SNI mismatch, insecure mode, mutual TLS, saving and restarting
+with persisted PEM credentials, reset, and the will when the app is killed. It
+starts its own broker (with plain, TLS, and mutual-TLS listeners) on free local
+ports and runs the app in a temporary directory, so neither your broker nor
+`MQTTClient/data/` is touched. It needs mosquitto, mosquitto-clients, and
+openssl and takes under a minute:
 
 ```sh
 "$MM_MODULES/out/bin/shell" --run scripts/test-mqttclient-linux.sh   # -- -v prints every reply
@@ -262,6 +281,13 @@ mosquitto_pub -h "$MQTT_SERVER" -t '/led' -m on
 mosquitto_pub -h "$MQTT_SERVER" -t '/print' -m 'hello pico'
 mosquitto_pub -h "$MQTT_SERVER" -t '/ping' -m ''
 mosquitto_pub -h "$MQTT_SERVER" -t '/exit' -m ''
+```
+
+Over TLS on port 8883 with a private CA:
+
+```sh
+mosquitto_sub -h "$MQTT_SERVER" -p 8883 --cafile ca.pem -t '/online' -t '/temperature' -t '/led/state' -t '/uptime' -v
+mosquitto_pub -h "$MQTT_SERVER" -p 8883 --cafile ca.pem -t '/led' -m on
 ```
 
 A stock Mosquitto accepts only local clients. To let the Pico in, add this to
